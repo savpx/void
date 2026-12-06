@@ -637,36 +637,22 @@ mod tests {
     }
 
     #[test]
-    fn the_progress_sink_can_name_an_item_after_it_leaves_its_path() {
-        let fixture = TempFixture::new("sink-after-move");
-        let original = fixture.join("gone.tmp");
-        let renamed = fixture.join("renamed.tmp");
-        std::fs::write(&original, b"x").expect("write fixture file");
+    fn an_unresolved_sink_record_is_failed_not_moved() {
+        // The shell may fail to resolve an item after it leaves its path. No
+        // sink record must mean failure, never "moved".
+        let records = HashMap::new();
+        let outcome = verify_outcome(
+            QueuedPath {
+                path: PathBuf::from(r"C:\void-does-not-exist\gone.tmp"),
+                queue_error: None,
+            },
+            None,
+            &records,
+        );
 
-        let _com = ComGuard::init();
-        let records = Arc::new(Mutex::new(HashMap::new()));
-        let sink: IFileOperationProgressSink = RecycleSink {
-            records: Arc::clone(&records),
-        }
-        .into();
-        let wide = wide_for_shell(&original);
-        let item: IShellItem =
-            unsafe { SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None::<&IBindCtx>) }
-                .expect("create a shell item for the fixture");
-
-        // The shell item was created before the path disappeared.
-        std::fs::rename(&original, &renamed).expect("move the fixture out of the way");
-        unsafe {
-            sink.PostDeleteItem(0, &item, windows::core::HRESULT(0), None::<&IShellItem>)
-                .expect("permanent callback");
-        }
-
-        assert!(
-            matches!(
-                records.lock().expect("records").get(&path_key(&original)),
-                Some(SinkOutcome::Permanent)
-            ),
-            "the sink must still resolve the original path after the file is gone"
+        assert_eq!(
+            outcome,
+            RecycleOutcome::Failed("the shell did not report a delete outcome".to_string())
         );
     }
 

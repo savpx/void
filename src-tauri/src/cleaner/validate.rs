@@ -60,6 +60,14 @@ impl RootGate for RealRootGate<'_> {
         } else {
             std::fs::canonicalize(root).ok()
         };
+        // The lexical base can be a junction (for example the runner's
+        // `%TEMP%` -> `D:\a\_temp`). Compare canonical roots against canonical
+        // bases; a base that cannot be resolved contributes nothing, and the
+        // evaluation fails closed if no base resolves.
+        let canonical_bases: Vec<PathBuf> = expected_bases(category_id, self.known)
+            .iter()
+            .filter_map(|base| std::fs::canonicalize(base).ok())
+            .collect();
 
         evaluate_root(
             category_id,
@@ -69,13 +77,17 @@ impl RootGate for RealRootGate<'_> {
             &self.excluded,
             Some(&meta),
             canonical.as_deref(),
+            &canonical_bases,
         )
     }
 }
 
 /// Pure validation step. `meta` and `canonical` are `None` when the path is
 /// missing or did not canonicalize, so tests can exercise every rejection
-/// without creating reparse points on disk.
+/// without creating reparse points on disk. `canonical_bases` are the resolved
+/// allowed bases; the caller omits a base it could not resolve, and an empty
+/// slice fails closed.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn evaluate_root(
     category_id: &str,
     root: &Path,
@@ -84,6 +96,7 @@ pub(crate) fn evaluate_root(
     excluded: &[PathBuf],
     meta: Option<&FileMeta>,
     canonical: Option<&Path>,
+    canonical_bases: &[PathBuf],
 ) -> Result<PathBuf, String> {
     if is_unc_or_device_namespace(root) {
         return Err(format!(
@@ -135,7 +148,13 @@ pub(crate) fn evaluate_root(
     let canonical =
         canonical.ok_or_else(|| format!("{}: root did not canonicalize", root.display()))?;
 
-    if !bases
+    if canonical_bases.is_empty() {
+        return Err(format!(
+            "{category_id}: the allowed base could not be canonicalized"
+        ));
+    }
+
+    if !canonical_bases
         .iter()
         .any(|base| is_within(base, canonical, allow_base_itself))
     {
@@ -263,6 +282,7 @@ mod tests {
                 &[],
                 Some(&meta),
                 None,
+                &[],
             )
             .expect_err("UNC and device roots must be rejected");
             assert!(
@@ -277,23 +297,111 @@ mod tests {
         let fixture = TempFixture::new("validate-accept");
         let root = fixture.join("cache");
         std::fs::create_dir_all(&root).expect("create root");
-        let (meta, canonical) = directory_facts(&root);
+        let canonical = std::fs::canonicalize(&root).expect("fixture canonicalizes");
 
         let mut known = test_known();
         known.temp = Some(std::env::temp_dir());
+        // Exercise the production gate: it must canonicalize the base as well
+        // as the root, because the runner's %TEMP% is a junction to D:\a\_temp.
+        let gate = RealRootGate::new(&known, &[]);
+        let result = gate.validate("user_temp", &root);
+
+        assert_eq!(result.expect("root should be accepted"), canonical);
+    }
+
+    #[test]
+    fn accepts_a_root_whose_lexical_base_redirects() {
+        // Simulates %TEMP% being a junction: the lexical base and root are on
+        // C:, the canonical base and root are on D:.
+        let known = KnownFolders {
+            temp: Some(PathBuf::from(r"C:\Users\tester\AppData\Local\Temp")),
+            ..KnownFolders::default()
+        };
         let deny = Denylist::new(&known);
+        let meta = FileMeta {
+            kind: EntryKind::Directory,
+            len: 0,
+            attributes: 0,
+        };
+        let root = Path::new(r"C:\Users\tester\AppData\Local\Temp\void-...\cache");
+        let canonical = Path::new(r"\\?\D:\a\_temp\void-...\cache");
+        let canonical_bases = [PathBuf::from(r"\\?\D:\a\_temp")];
 
         let result = evaluate_root(
             "user_temp",
-            &root,
+            root,
             &known,
             &deny,
             &[],
             Some(&meta),
-            Some(&canonical),
+            Some(canonical),
+            &canonical_bases,
         );
 
-        assert_eq!(result.expect("root should be accepted"), canonical);
+        assert_eq!(
+            result.expect("a redirected base should be accepted"),
+            canonical
+        );
+    }
+
+    #[test]
+    fn rejects_a_canonical_root_outside_the_canonical_base() {
+        let known = KnownFolders {
+            temp: Some(PathBuf::from(r"C:\Users\tester\AppData\Local\Temp")),
+            ..KnownFolders::default()
+        };
+        let deny = Denylist::new(&known);
+        let meta = FileMeta {
+            kind: EntryKind::Directory,
+            len: 0,
+            attributes: 0,
+        };
+        let canonical_bases = [PathBuf::from(r"\\?\D:\a\_temp")];
+
+        let error = evaluate_root(
+            "user_temp",
+            Path::new(r"C:\Users\tester\AppData\Local\Temp\cache"),
+            &known,
+            &deny,
+            &[],
+            Some(&meta),
+            Some(Path::new(r"\\?\D:\elsewhere\cache")),
+            &canonical_bases,
+        )
+        .expect_err("a canonical root outside the canonical base must be rejected");
+
+        assert!(
+            error.contains("canonical path leaves the allowed base"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn rejects_when_no_allowed_base_canonicalizes() {
+        let known = KnownFolders {
+            temp: Some(PathBuf::from(r"C:\Users\tester\AppData\Local\Temp")),
+            ..KnownFolders::default()
+        };
+        let deny = Denylist::new(&known);
+        let meta = FileMeta {
+            kind: EntryKind::Directory,
+            len: 0,
+            attributes: 0,
+        };
+
+        let error = evaluate_root(
+            "user_temp",
+            Path::new(r"C:\Users\tester\AppData\Local\Temp\cache"),
+            &known,
+            &deny,
+            &[],
+            Some(&meta),
+            Some(Path::new(r"\\?\C:\Users\tester\AppData\Local\Temp\cache")),
+            &[],
+        )
+        .expect_err("an unresolvable base must fail closed");
+
+        assert!(error.contains("could not be canonicalized"), "{error}");
     }
 
     #[test]
@@ -317,6 +425,7 @@ mod tests {
             &[],
             Some(&meta),
             Some(&canonical),
+            &[],
         )
         .expect_err("an arbitrary root must be rejected");
 
@@ -342,6 +451,7 @@ mod tests {
             &[],
             Some(&meta),
             None,
+            &[],
         )
         .expect_err("a reparse root must be rejected");
 
@@ -363,6 +473,7 @@ mod tests {
             &[],
             Some(&meta),
             Some(&canonical),
+            &[],
         )
         .expect_err("C:\\Windows must be rejected");
 
@@ -388,6 +499,7 @@ mod tests {
             &[],
             Some(&meta),
             Some(&canonical),
+            &[],
         )
         .expect_err("only the temp root may equal its base");
 
@@ -407,6 +519,7 @@ mod tests {
             &[],
             None,
             None,
+            &[],
         )
         .expect_err("a missing root must be rejected");
 
