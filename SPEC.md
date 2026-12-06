@@ -31,6 +31,8 @@ Void is deliberately small in scope. It does not clean the registry, does not
 - No macOS or Linux build.
 - No auto-update.
 - No network access at runtime.
+- No tray icon, no background process and no autostart in v1.0. Closing the
+  window, or choosing close from the taskbar, exits the process completely.
 
 ## 4. Platform
 
@@ -50,6 +52,10 @@ Void is deliberately small in scope. It does not clean the registry, does not
 | Flow | Scan -> review -> confirm -> clean |
 | License | GPL-3.0-only, with the project name and logo kept as a trademark |
 | Telemetry | None |
+| Close behaviour | Closing the window exits the process; nothing stays resident |
+| Tray | No tray icon in v1 |
+| Autostart | Off by default; when enabled it opens the Void window at Windows sign-in; ships with the installer release (v1.1), not with the portable ZIP |
+| Memory budget | At most 120 MB for the whole process tree (Void plus WebView2 children) with the window open in a release build; zero when closed |
 
 ## 6. Product principles
 
@@ -219,7 +225,15 @@ struct CleanResult {
 
 - Cold start under 1 s.
 - Binary size target under 12 MB (zipped release).
-- Memory under 150 MB during a scan.
+- At most 120 MB for the whole process tree (Void.exe plus its
+  msedgewebview2.exe children) with the window open in a release build, and
+  zero when closed. Measured by summing those processes in a release build.
+- The scanner streams progress and per-category results, stays cancellable at
+  any time, and never holds a whole directory listing in memory when that
+  listing can be streamed.
+- Scan speed matters: a typical user profile finishes in a few seconds on an
+  SSD, and the first category results appear while the scan is still running.
+  Real numbers are measured and published per release, not promised.
 - No blocking of the UI thread.
 - No network access in v1.
 - English UI in v1. Localization comes later.
@@ -233,7 +247,8 @@ struct CleanResult {
   exact build, and GitHub build provenance.
 - v1.1: NSIS per-user installer, no administrator rights and no UAC, installs
   under `%LOCALAPPDATA%\Void`, adds a Start Menu shortcut and an uninstaller,
-  and upgrades in place, removing files from the previous version.
+  and upgrades in place, removing files from the previous version. It also
+  creates or removes the per-user autostart entry when that setting changes.
 - User settings and logs live in `%LOCALAPPDATA%\Void`, outside the install
   directory, so upgrades and uninstalls do not touch them. The uninstaller asks
   whether to keep or delete them.
@@ -241,7 +256,7 @@ struct CleanResult {
   with a minisign key; the private key lives only in CI secrets and never in the
   repository; the app rejects unsigned or invalid updates.
 - The portable ZIP stays as a secondary artifact for users who do not want an
-  installation.
+  installation. It does not offer autostart.
 - No Authenticode code signing at first. The SmartScreen warning on first
   download is expected. SignPath Foundation is a later step.
 
@@ -257,7 +272,8 @@ struct CleanResult {
 
 ## 16. Roadmap after v1
 
-- Per-user installer with in-place upgrade (v1.1).
+- Per-user installer with in-place upgrade (v1.1), plus a per-user autostart
+  toggle (off by default, ships with the installer).
 - Signed auto-update through `tauri-plugin-updater` (v1.2).
 - Elevated mode: Windows Update cache, `C:\Windows\Temp`, Windows.old,
   WinSxS/DISM component cleanup, Delivery Optimization.
