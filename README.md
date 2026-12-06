@@ -7,10 +7,12 @@ to the Recycle Bin.
 
 ## Status
 
-Early scaffolding. The repository currently contains the Tauri 2 + Svelte 5 +
-TypeScript shell, the idle screen, a read-only scanner core and the `scan` /
-`cancel_scan` Tauri commands. There is no cleaner yet and nothing is deleted by
-this code. The idle screen does not call the scanner yet.
+Early scaffolding. The repository contains the Tauri 2 + Svelte 5 + TypeScript
+shell, the idle screen, a read-only scanner core and the `scan`, `cancel_scan`
+and `categories` Tauri commands. The idle screen loads the category list and
+starts a scan on click or Enter; the results screen shows the real per-category
+sizes, file counts, skipped counts and scan errors, and a running scan can be
+cancelled. There is still no cleaner, so nothing is deleted by this code.
 
 The product scope and safety rules are defined in [SPEC.md](SPEC.md).
 
