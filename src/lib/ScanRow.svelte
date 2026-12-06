@@ -10,6 +10,8 @@
     errors: string[];
     selected: boolean;
     disabled: boolean;
+    locked: boolean;
+    dimmed: boolean;
     pending: boolean;
     onToggle: (id: string) => void;
   }
@@ -22,6 +24,8 @@
     errors,
     selected,
     disabled,
+    locked,
+    dimmed,
     pending,
     onToggle,
   }: Props = $props();
@@ -39,6 +43,8 @@
   class="row"
   class:selected
   class:zero
+  class:locked
+  class:dimmed
   class:caution={category.risk === "caution"}
   class:is-disabled={disabled}
 >
@@ -207,6 +213,27 @@
 
   .zero .check {
     border-color: var(--line);
+  }
+
+  .locked .name {
+    color: var(--ink-35);
+  }
+
+  .locked .description {
+    color: var(--ink-25);
+  }
+
+  .locked .size,
+  .locked .risk {
+    color: var(--ink-35);
+  }
+
+  .locked .check {
+    border-color: var(--line);
+  }
+
+  .dimmed {
+    opacity: 0.55;
   }
 
   @media (forced-colors: active) {

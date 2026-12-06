@@ -7,6 +7,9 @@
   import { DEFAULT_CATEGORY_COUNT } from "./lib/types";
   import type {
     CategoryInfo,
+    CleanProgress,
+    CleanRequest,
+    CleanResult,
     ResultsPhase,
     ScanProgress,
     ScanResult,
@@ -24,6 +27,10 @@
   let progressCompleted = $state(0);
   let progressTotal = $state(DEFAULT_CATEGORY_COUNT);
   let progressCategoryId = $state<string | null>(null);
+  let dryRun = $state(false);
+  let cleanResult = $state<CleanResult | null>(null);
+  let cleanProgress = $state<CleanProgress | null>(null);
+  let cleanError = $state("");
 
   let locationCount = $derived(categories.length || DEFAULT_CATEGORY_COUNT);
   let currentCategory = $derived(
@@ -50,11 +57,14 @@
             ?.default_selected === true,
       )
       .map((item) => item.category_id);
+    cleanResult = null;
+    cleanProgress = null;
+    cleanError = "";
     phase = "results";
   }
 
   async function startScan() {
-    if (phase === "scanning") {
+    if (phase === "scanning" || phase === "cleaning") {
       return;
     }
 
@@ -65,6 +75,9 @@
     progressCompleted = 0;
     progressCategoryId = null;
     progressTotal = categories.length || DEFAULT_CATEGORY_COUNT;
+    cleanResult = null;
+    cleanProgress = null;
+    cleanError = "";
     phase = "scanning";
 
     try {
@@ -98,9 +111,61 @@
     if (!item || item.bytes === 0) {
       return;
     }
+
+    if (id === "recycle_bin") {
+      selected = selected.includes(id) ? [] : ["recycle_bin"];
+      return;
+    }
+
+    // The bin is mutually exclusive with every moveable category. This branch
+    // is defensive as well: the UI locks the other rows while the bin is on.
+    if (selected.includes("recycle_bin")) {
+      selected = [id];
+      return;
+    }
+
     selected = selected.includes(id)
       ? selected.filter((candidate) => candidate !== id)
       : [...selected, id];
+  }
+
+  async function confirmClean() {
+    if (phase !== "results" && phase !== "clean-failed") {
+      return;
+    }
+    if (selected.length === 0) {
+      return;
+    }
+
+    const request: CleanRequest = {
+      category_ids: [...selected],
+      dry_run: dryRun,
+      confirmed: !dryRun,
+    };
+
+    cleanError = "";
+    cleanResult = null;
+    cleanProgress = null;
+    phase = "cleaning";
+
+    try {
+      const outcome = await invoke<CleanResult>("clean", { request });
+      cleanResult = outcome;
+      phase = "summary";
+    } catch (error) {
+      cleanError = describeError(error);
+      phase = "clean-failed";
+    }
+  }
+
+  function backToResults() {
+    if (phase !== "summary") {
+      return;
+    }
+    cleanResult = null;
+    cleanProgress = null;
+    cleanError = "";
+    phase = "results";
   }
 
   async function cancelScan() {
@@ -143,7 +208,8 @@
     void loadCategories();
 
     let disposed = false;
-    let unlisten: UnlistenFn | undefined;
+    let unlistenScan: UnlistenFn | undefined;
+    let unlistenClean: UnlistenFn | undefined;
 
     void listen<ScanProgress>("scan://progress", (event) => {
       if (phase !== "scanning") {
@@ -159,11 +225,28 @@
         if (disposed) {
           stop();
         } else {
-          unlisten = stop;
+          unlistenScan = stop;
         }
       })
       .catch(() => {
         // Running outside Tauri: the scan itself will report the failure.
+      });
+
+    void listen<CleanProgress>("clean://progress", (event) => {
+      if (phase !== "cleaning") {
+        return;
+      }
+      cleanProgress = event.payload;
+    })
+      .then((stop) => {
+        if (disposed) {
+          stop();
+        } else {
+          unlistenClean = stop;
+        }
+      })
+      .catch(() => {
+        // Running outside Tauri: clean itself will report the failure.
       });
 
     window.addEventListener("keydown", onKeyDown, true);
@@ -171,7 +254,8 @@
 
     return () => {
       disposed = true;
-      unlisten?.();
+      unlistenScan?.();
+      unlistenClean?.();
       window.removeEventListener("keydown", onKeyDown, true);
       window.removeEventListener("pointerdown", onPointerDown, true);
       document.documentElement.classList.remove("kb");
@@ -186,7 +270,7 @@
       <div class="bar" aria-hidden="true"></div>
 
       <p class="status" aria-live="polite" aria-atomic="true">
-        <span class="version">v{version}</span><span class="sep">{" · "}</span><span class="locations">{locationCount} LOCATIONS</span><span class="sep">{" · "}</span><span class="scanonly">SCAN ONLY</span>
+        <span class="version">v{version}</span><span class="sep">{" · "}</span><span class="locations">{locationCount} LOCATIONS</span><span class="sep">{" · "}</span><span class="ready">CLEANER READY</span>
       </p>
 
       <button
@@ -216,10 +300,21 @@
     {currentCategory}
     {errorText}
     {locationCount}
+    {dryRun}
+    {cleanResult}
+    {cleanProgress}
+    {cleanError}
     onToggle={toggleRow}
     onCancel={() => void cancelScan()}
     onRescan={() => void startScan()}
     onRetry={() => void startScan()}
+    onToggleDryRun={() => {
+      if (phase === "results") {
+        dryRun = !dryRun;
+      }
+    }}
+    onConfirmClean={() => void confirmClean()}
+    onBackToResults={backToResults}
   />
 {/if}
 
@@ -282,7 +377,7 @@
     color: var(--accent);
   }
 
-  .scanonly {
+  .ready {
     color: var(--ink-45);
   }
 

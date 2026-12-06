@@ -10,21 +10,20 @@ instead of calling it a move.
 ## Status
 
 Early scaffolding. The repository contains the Tauri 2 + Svelte 5 + TypeScript
-shell, the idle screen, a read-only scanner core and the `scan`, `cancel_scan`
-and `categories` Tauri commands. The idle screen loads the category list and
-starts a scan on click or Enter; the results screen shows the real per-category
-sizes, file counts, skipped counts and scan errors, and a running scan can be
-cancelled.
+shell, the idle screen, a read-only scanner core and the `scan`, `cancel_scan`,
+`categories` and `clean` Tauri commands. The idle screen loads the category
+list and starts a scan on click or Enter; the results screen shows the real
+per-category sizes, file counts, skipped counts and scan errors, and a running
+scan can be cancelled.
 
-The Rust side also has a cleaner (`clean`) whose real runs require explicit
-confirmation. It validates the ten category roots, pre-scans the selected ones,
-and normally moves files to the Recycle Bin in bounded batches with a per-run
-log. Only files are moved: directories that become empty are left in place. A
-dry run does not require confirmation and never creates a log, writes to disk,
-or calls the recycler. The `recycle_bin` category empties the bin permanently
-and cannot be combined with any other category in one request, because emptying
-after a recycle would destroy the files just moved there. It is not wired to
-the frontend yet, so the current UI never invokes it.
+The results screen is wired to the cleaner (`clean`). A real clean requires
+explicit confirmation and normally moves files to the Recycle Bin in bounded
+batches with a per-run log. Only files are moved: directories that become empty
+are left in place. The `recycle_bin` category empties the bin permanently and
+cannot be combined with any other category in one request, because emptying
+after a recycle would destroy the files just moved there. A dry run only counts
+what would be moved or what emptying the Recycle Bin would destroy; it deletes
+nothing and creates no log.
 
 Deletions are recoverable in the normal case, but a move is not guaranteed to
 stay recoverable: if the Recycle Bin is disabled, full or on a volume that does

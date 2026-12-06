@@ -2,11 +2,14 @@
   import { tick } from "svelte";
   import type {
     CategoryInfo,
+    CleanProgress,
+    CleanResult,
     ResultsPhase,
     ScanProgress,
     ScanResult,
   } from "./types";
   import ScanRow from "./ScanRow.svelte";
+  import CleanDialog from "./CleanDialog.svelte";
   import { formatBytes, formatCount, formatDuration } from "./format";
 
   interface Props {
@@ -20,10 +23,17 @@
     currentCategory: string | null;
     errorText: string;
     locationCount: number;
+    dryRun: boolean;
+    cleanResult: CleanResult | null;
+    cleanProgress: CleanProgress | null;
+    cleanError: string;
     onToggle: (id: string) => void;
     onCancel: () => void;
     onRescan: () => void;
     onRetry: () => void;
+    onToggleDryRun: () => void;
+    onConfirmClean: () => void;
+    onBackToResults: () => void;
   }
 
   let {
@@ -37,10 +47,17 @@
     currentCategory,
     errorText,
     locationCount,
+    dryRun,
+    cleanResult,
+    cleanProgress,
+    cleanError,
     onToggle,
     onCancel,
     onRescan,
     onRetry,
+    onToggleDryRun,
+    onConfirmClean,
+    onBackToResults,
   }: Props = $props();
 
   interface Row {
@@ -51,8 +68,14 @@
     errors: string[];
     selected: boolean;
     disabled: boolean;
+    locked: boolean;
+    dimmed: boolean;
     pending: boolean;
   }
+
+  let binOnly = $derived(
+    selected.length === 1 && selected[0] === "recycle_bin",
+  );
 
   let rows = $derived.by((): Row[] =>
     categories.map((category) => {
@@ -66,6 +89,8 @@
           errors: [],
           selected: false,
           disabled: true,
+          locked: false,
+          dimmed: false,
           pending: !event,
         };
       }
@@ -74,6 +99,10 @@
         (candidate) => candidate.category_id === category.id,
       );
       const bytes = item?.bytes ?? 0;
+      const locked =
+        phase === "results" &&
+        binOnly &&
+        category.id !== "recycle_bin";
       return {
         category,
         bytes,
@@ -81,10 +110,32 @@
         skipped: item?.skipped ?? 0,
         errors: item?.errors ?? [],
         selected: selected.includes(category.id),
-        disabled: bytes === 0,
+        disabled: bytes === 0 || locked || phase === "cleaning",
+        locked,
+        dimmed: phase === "cleaning",
         pending: false,
       };
     }),
+  );
+
+  let selectedDetails = $derived.by(() =>
+    categories
+      .filter((category) => selected.includes(category.id))
+      .map((category) => {
+        const item = result?.items.find(
+          (candidate) => candidate.category_id === category.id,
+        );
+        return {
+          id: category.id,
+          name: category.name,
+          bytes: item?.bytes ?? 0,
+          files: item?.files ?? 0,
+        };
+      }),
+  );
+
+  let binItems = $derived(
+    selectedDetails.find((item) => item.id === "recycle_bin")?.files ?? 0,
   );
 
   let selectedBytes = $derived.by(() => {
@@ -106,14 +157,220 @@
     phase === "results" && (result?.total_bytes ?? 0) === 0,
   );
 
-  let heroValue = $derived(
-    phase === "scanning" ? "—" : formatBytes(selectedBytes),
+  let summaryBin = $derived(
+    cleanResult?.categories.length === 1 &&
+      cleanResult.categories[0]?.permanent === true,
   );
+  let summaryDry = $derived(cleanResult?.dry_run === true);
+  let summaryBinCategory = $derived(
+    summaryBin ? cleanResult?.categories[0] : undefined,
+  );
+  let summaryWouldBytes = $derived(
+    cleanResult
+      ? cleanResult.categories.reduce((sum, category) => sum + category.bytes, 0)
+      : 0,
+  );
+  let summaryWouldFiles = $derived(
+    cleanResult
+      ? cleanResult.categories.reduce((sum, category) => sum + category.files, 0)
+      : 0,
+  );
+  let summaryBinItems = $derived(
+    summaryBin
+      ? summaryDry
+        ? (summaryBinCategory?.files ?? 0)
+        : (cleanResult?.permanent_deleted ?? 0)
+      : 0,
+  );
+  let summaryBinBytes = $derived(
+    summaryBin ? (summaryBinCategory?.bytes ?? selectedBytes) : 0,
+  );
+  let summaryBinFailed = $derived(
+    summaryBin &&
+      !summaryDry &&
+      (cleanResult?.failed ?? 0) > 0 &&
+      (cleanResult?.permanent_deleted ?? 0) === 0,
+  );
+  let summaryLabel = $derived.by(() => {
+    if (summaryBin) {
+      if (summaryDry) {
+        return "WOULD EMPTY";
+      }
+      return summaryBinFailed
+        ? "RECYCLE BIN NOT EMPTIED"
+        : "RECYCLE BIN EMPTIED";
+    }
+    return summaryDry ? "WOULD MOVE" : "MOVED";
+  });
+  let summaryValue = $derived(
+    summaryBin
+      ? `${formatCount(summaryBinItems)} ${
+          summaryBinItems === 1 ? "item" : "items"
+        }`
+      : formatBytes(
+          summaryDry ? summaryWouldBytes : (cleanResult?.bytes_moved ?? 0),
+        ),
+  );
+  let summarySubline = $derived.by(() => {
+    if (!cleanResult) {
+      return "";
+    }
+    if (summaryBin) {
+      const destroyedBytes = summaryBinFailed ? 0 : summaryBinBytes;
+      return `${formatBytes(destroyedBytes)} ${
+        summaryDry ? "would be destroyed" : "destroyed"
+      } · ${formatCount(cleanResult.skipped)} skipped · ${formatCount(cleanResult.failed)} failed`;
+    }
+    const files = summaryDry ? summaryWouldFiles : cleanResult.moved;
+    return `${formatCount(files)} files ${
+      summaryDry ? "would move" : "moved"
+    } · ${formatCount(cleanResult.skipped)} skipped · ${formatCount(cleanResult.failed)} failed`;
+  });
+  let summaryPermanentWarning = $derived.by(() => {
+    if (!cleanResult || summaryBin || cleanResult.permanent_deleted === 0) {
+      return "";
+    }
+    const count = cleanResult.permanent_deleted;
+    return `${formatCount(count)} ${
+      count === 1 ? "file was" : "files were"
+    } permanently deleted because the Recycle Bin could not hold ${
+      count === 1 ? "it" : "them"
+    }.`;
+  });
+  let summaryMovedNote = $derived(
+    !summaryDry && !summaryBin && (cleanResult?.moved ?? 0) > 0
+      ? "Empty the Recycle Bin to free the space."
+      : "",
+  );
+  let summaryAbortedNote = $derived(
+    cleanResult?.aborted
+      ? "The operation was stopped early; some files were left untouched."
+      : "",
+  );
+  let summaryErrorGroups = $derived.by(() => {
+    if (!cleanResult) {
+      return [];
+    }
+    return cleanResult.categories
+      .filter((category) => category.errors.length > 0)
+      .map((category) => {
+        const shown = category.errors.slice(0, 5);
+        return {
+          id: category.category_id,
+          name:
+            categories.find(
+              (candidate) => candidate.id === category.category_id,
+            )?.name ?? category.category_id,
+          errors: shown,
+          failed: category.failed,
+        };
+      });
+  });
+  let summaryNoErrorDetails = $derived(
+    cleanResult !== null &&
+      cleanResult.failed > 0 &&
+      summaryErrorGroups.length === 0,
+  );
+  let summaryLogPath = $derived(
+    cleanResult && !summaryDry ? cleanResult.log_path : "",
+  );
+  let summaryAnnouncement = $derived.by(() => {
+    if (phase !== "summary" || !cleanResult) {
+      return undefined;
+    }
+    return [
+      summaryLabel,
+      summaryValue,
+      summarySubline,
+      summaryPermanentWarning,
+      summaryMovedNote,
+      summaryDry ? "Nothing was deleted" : "",
+      summaryAbortedNote,
+    ]
+      .filter(Boolean)
+      .join(". ");
+  });
+
+  let heroLabel = $derived.by(() => {
+    if (phase === "scanning") {
+      return "SCANNING";
+    }
+    if (phase === "cleaning") {
+      if (dryRun && binOnly) {
+        return "WOULD EMPTY";
+      }
+      if (!cleanProgress) {
+        return "PREPARING";
+      }
+      return dryRun ? "PREVIEWING" : "CLEANING";
+    }
+    if (phase === "summary") {
+      return summaryLabel;
+    }
+    return "SELECTED";
+  });
+
+  let heroValue = $derived.by(() => {
+    if (phase === "scanning" || phase === "cleaning") {
+      return "—";
+    }
+    if (phase === "summary") {
+      return summaryValue;
+    }
+    return formatBytes(selectedBytes);
+  });
+
+  let heroPending = $derived(
+    phase === "scanning" || phase === "cleaning",
+  );
+
+  let headerState = $derived.by(() => {
+    if (phase === "scanning") {
+      return "scanning";
+    }
+    if (phase === "cleaning") {
+      if (dryRun) {
+        return cleanProgress ? "previewing" : "preparing";
+      }
+      return "cleaning";
+    }
+    return "";
+  });
+
+  let cleanCategoryName = $derived.by(() => {
+    if (!cleanProgress) {
+      return "Preparing";
+    }
+    if (!cleanProgress.category_id) {
+      return dryRun ? "Previewing" : "Cleaning";
+    }
+    return (
+      categories.find(
+        (category) => category.id === cleanProgress?.category_id,
+      )?.name ?? cleanProgress.category_id
+    );
+  });
 
   let heroSubline = $derived.by(() => {
     if (phase === "scanning") {
       const suffix = currentCategory ? ` · ${currentCategory}` : "";
       return `${Math.min(progressCompleted, progressTotal)} of ${progressTotal} locations${suffix}`;
+    }
+    if (phase === "cleaning") {
+      if (dryRun && binOnly) {
+        return `Recycle Bin · ${formatCount(binItems)} ${
+          binItems === 1 ? "item" : "items"
+        }, ${formatBytes(selectedBytes)} would be destroyed`;
+      }
+      if (!cleanProgress) {
+        return dryRun ? "Preparing the preview" : "Preparing the clean";
+      }
+      return `${cleanCategoryName} · ${formatCount(cleanProgress.done_files)}/${formatCount(cleanProgress.total_files)} files ${
+        dryRun ? "would be cleaned" : "cleaned"
+      }`;
+    }
+    if (phase === "summary") {
+      return summarySubline;
     }
     if (empty && !result?.cancelled) {
       return "Nothing to clean";
@@ -136,9 +393,118 @@
     }`,
   );
 
+  let cleanPercent = $derived(
+    cleanProgress && cleanProgress.total_files > 0
+      ? Math.min(
+          100,
+          Math.max(
+            0,
+            (cleanProgress.done_files / cleanProgress.total_files) * 100,
+          ),
+        )
+      : 0,
+  );
+
+  let cleanProgressText = $derived.by(() => {
+    if (dryRun && binOnly) {
+      return "Recycle Bin preview";
+    }
+    if (!cleanProgress) {
+      return dryRun ? "Preparing the preview" : "Preparing the clean";
+    }
+    return `${cleanCategoryName}, ${formatCount(cleanProgress.done_files)} of ${formatCount(cleanProgress.total_files)} files ${
+      dryRun ? "would be cleaned" : "cleaned"
+    }`;
+  });
+
+  let progressWidth = $derived(
+    phase === "scanning"
+      ? `${progressPercent}%`
+      : phase === "cleaning" && cleanProgress
+        ? `${cleanPercent}%`
+        : undefined,
+  );
+
+  let primaryLabel = $derived.by(() => {
+    if (binOnly) {
+      return dryRun ? "PREVIEW BIN" : "EMPTY RECYCLE BIN";
+    }
+    return dryRun
+      ? `PREVIEW ${formatBytes(selectedBytes)}`
+      : `FREE ${formatBytes(selectedBytes)}`;
+  });
+
+  let primaryDisabled = $derived(
+    selectedBytes <= 0 || phase !== "results",
+  );
+
+  let dialogOpen = $state(false);
+  let copyState = $state<"idle" | "copied" | "failed">("idle");
+
+  async function copyLogPath() {
+    if (!cleanResult?.log_path) {
+      return;
+    }
+    try {
+      if (!navigator.clipboard?.writeText) {
+        throw new Error("clipboard unavailable");
+      }
+      await navigator.clipboard.writeText(cleanResult.log_path);
+      copyState = "copied";
+    } catch {
+      copyState = "failed";
+    }
+  }
+
+  function openCleanDialog() {
+    if (phase !== "results" || primaryDisabled) {
+      return;
+    }
+    dialogOpen = true;
+  }
+
+  function closeCleanDialog() {
+    dialogOpen = false;
+  }
+
+  function confirmCleanDialog() {
+    dialogOpen = false;
+    onConfirmClean();
+  }
+
+  function handleDialogClosed() {
+    if (phase === "cleaning") {
+      void tick().then(() => cleanStatus?.focus());
+      return;
+    }
+    (primaryButton ?? retryButton)?.focus();
+  }
+
+  function retryClean() {
+    if (phase === "clean-failed") {
+      dialogOpen = true;
+    }
+  }
+
+  $effect(() => {
+    if (phase !== "results" && phase !== "clean-failed" && dialogOpen) {
+      dialogOpen = false;
+    }
+  });
+
+  $effect(() => {
+    if (phase === "summary") {
+      copyState = "idle";
+    }
+  });
+
   let cancelButton = $state<HTMLButtonElement>();
   let rescanButton = $state<HTMLButtonElement>();
   let retryButton = $state<HTMLButtonElement>();
+  let scanAgainButton = $state<HTMLButtonElement>();
+  let backToResultsButton = $state<HTMLButtonElement>();
+  let primaryButton = $state<HTMLButtonElement>();
+  let cleanStatus = $state<HTMLElement>();
   let list = $state<HTMLDivElement>();
 
   function isTypingTarget(target: Element | null): boolean {
@@ -184,8 +550,12 @@
           ".check:not(:disabled)",
         );
         focusIfIdle(firstEnabled ?? rescanButton);
-      } else if (nextPhase === "failed") {
+      } else if (nextPhase === "failed" || nextPhase === "clean-failed") {
         focusIfIdle(retryButton);
+      } else if (nextPhase === "summary") {
+        focusIfIdle(
+          cleanResult?.dry_run ? backToResultsButton : scanAgainButton,
+        );
       }
     });
   });
@@ -196,89 +566,192 @@
     <div class="head-inner">
       <h1 class="wordmark" aria-label="Void">V<span class="wordmark-dim">O</span>ID</h1>
       <span class="locations">· {locationCount} locations</span>
-      {#if phase === "scanning"}
-        <span class="state">scanning</span>
+      {#if phase === "results"}
+        <label class="dry" class:on={dryRun}>
+          <span class="dry-text">DRY RUN</span>
+          <input
+            class="dry-switch"
+            type="checkbox"
+            checked={dryRun}
+            onchange={onToggleDryRun}
+          />
+        </label>
+      {:else if phase === "scanning" || phase === "cleaning"}
+        <span class="state">{headerState}</span>
       {/if}
     </div>
   </header>
 
   <div class="body">
-    {#if phase === "failed"}
+    {#if phase === "failed" || phase === "clean-failed"}
       <section class="failure" role="alert">
-        <h2>SCAN FAILED</h2>
-        <p>{errorText}</p>
-        <button
-          class="secondary"
-          type="button"
-          bind:this={retryButton}
-          onclick={onRetry}
-        >
-          TRY AGAIN
-        </button>
+        <h2>{phase === "failed" ? "SCAN FAILED" : "CLEAN FAILED"}</h2>
+        <p>{phase === "failed" ? errorText : cleanError}</p>
+        <div class="failure-actions">
+          <button
+            class="secondary"
+            type="button"
+            bind:this={retryButton}
+            onclick={phase === "failed" ? onRetry : retryClean}
+          >
+            TRY AGAIN
+          </button>
+          {#if phase === "clean-failed"}
+            <button class="secondary" type="button" onclick={onRescan}>
+              RESCAN
+            </button>
+          {/if}
+        </div>
       </section>
     {:else}
-      <section class="hero" aria-label="Scan summary">
-        <p class="hero-label">
-          {phase === "scanning" ? "SCANNING" : "SELECTED"}
-        </p>
+      <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+      <section
+        class="hero"
+        class:clean-status={phase === "cleaning"}
+        tabindex={phase === "cleaning" ? -1 : undefined}
+        bind:this={cleanStatus}
+        role={phase === "cleaning" ? "status" : undefined}
+        aria-label={phase === "summary"
+          ? "Clean result"
+          : phase === "cleaning"
+            ? "Clean progress"
+            : "Scan summary"}
+      >
+        <p class="hero-label">{heroLabel}</p>
         <output
           class="hero-value"
-          class:pending={phase === "scanning"}
-          aria-live="polite"
-          aria-atomic="true">{heroValue}</output
+          class:pending={heroPending}
+          aria-live={phase === "cleaning" ? "off" : "polite"}
+          aria-atomic="true"
+          aria-label={summaryAnnouncement}>{heroValue}</output
         >
         <p class="hero-subline">{heroSubline}</p>
         {#if phase === "results" && result?.cancelled}
           <p class="hero-note">scan cancelled</p>
         {/if}
-        {#if phase === "scanning"}
+        {#if phase === "scanning" || phase === "cleaning"}
           <div
             class="progress"
+            class:indeterminate={phase === "cleaning" && !cleanProgress}
             role="progressbar"
-            aria-label="Scan progress"
+            aria-label={phase === "cleaning"
+              ? "Clean progress"
+              : "Scan progress"}
             aria-valuemin="0"
-            aria-valuemax={progressTotal}
-            aria-valuenow={Math.min(progressCompleted, progressTotal)}
-            aria-valuetext={progressText}
+            aria-valuemax={phase === "scanning" ? progressTotal : 100}
+            aria-valuenow={phase === "scanning"
+              ? Math.min(progressCompleted, progressTotal)
+              : cleanProgress
+                ? cleanPercent
+                : undefined}
+            aria-valuetext={phase === "cleaning"
+              ? cleanProgressText
+              : progressText}
           >
-            <span class="progress-fill" style="width: {progressPercent}%"></span>
+            <span class="progress-fill" style:width={progressWidth}></span>
           </div>
         {/if}
       </section>
 
-      <div
-        class="list"
-        role="group"
-        aria-label="Cleanup categories"
-        aria-busy={phase === "scanning"}
-        bind:this={list}
-      >
-        <div class="columns" aria-hidden="true">
-          <span></span>
-          <span></span>
-          <span>LOCATION</span>
-          <span class="col-size">SIZE</span>
-          <span class="col-risk">RISK</span>
-        </div>
+      {#if phase === "summary" && cleanResult}
+        <section class="summary" aria-label="Clean result details">
+          {#if summaryDry}
+            <p class="summary-note">Nothing was deleted</p>
+          {/if}
+          {#if summaryPermanentWarning}
+            <p class="summary-warning">{summaryPermanentWarning}</p>
+          {/if}
+          {#if summaryErrorGroups.length > 0}
+            <div
+              class="summary-errors"
+              role="region"
+              aria-label="Clean errors"
+            >
+              <p class="errors-label">ERRORS</p>
+              {#each summaryErrorGroups as group (group.id)}
+                <div class="error-group">
+                  <p class="error-category">{group.name}</p>
+                  <ul class="error-list">
+                    {#each group.errors as error}
+                      <li>{error}</li>
+                    {/each}
+                  </ul>
+                  {#if group.failed > group.errors.length}
+                    <p class="error-failures">
+                      showing {group.errors.length} of {formatCount(group.failed)} failures
+                    </p>
+                  {/if}
+                </div>
+              {/each}
+            </div>
+          {:else if summaryNoErrorDetails}
+            <p class="summary-note">No error details were recorded.</p>
+          {/if}
+          {#if summaryMovedNote}
+            <p class="summary-note">{summaryMovedNote}</p>
+          {/if}
+          {#if summaryAbortedNote}
+            <p class="summary-note">{summaryAbortedNote}</p>
+          {/if}
 
-        {#each rows as row (row.category.id)}
-          <ScanRow
-            category={row.category}
-            bytes={row.bytes}
-            files={row.files}
-            skipped={row.skipped}
-            errors={row.errors}
-            selected={row.selected}
-            disabled={row.disabled}
-            pending={row.pending}
-            onToggle={onToggle}
-          />
-        {/each}
-      </div>
+          {#if summaryLogPath}
+            <div class="log">
+              <p class="log-label">LOG</p>
+              <div class="log-row">
+                <span class="log-path">{summaryLogPath}</span>
+                <button
+                  class="secondary copy"
+                  type="button"
+                  onclick={copyLogPath}
+                >
+                  {copyState === "copied" ? "COPIED" : "COPY PATH"}
+                </button>
+              </div>
+              {#if copyState === "failed"}
+                <p class="copy-error">
+                  Could not copy. Select the path and copy it manually.
+                </p>
+              {/if}
+            </div>
+          {/if}
+        </section>
+      {:else}
+        <div
+          class="list"
+          role="group"
+          aria-label="Cleanup categories"
+          aria-busy={phase === "scanning" || phase === "cleaning"}
+          bind:this={list}
+        >
+          <div class="columns" aria-hidden="true">
+            <span></span>
+            <span></span>
+            <span>LOCATION</span>
+            <span class="col-size">SIZE</span>
+            <span class="col-risk">RISK</span>
+          </div>
+
+          {#each rows as row (row.category.id)}
+            <ScanRow
+              category={row.category}
+              bytes={row.bytes}
+              files={row.files}
+              skipped={row.skipped}
+              errors={row.errors}
+              selected={row.selected}
+              disabled={row.disabled}
+              locked={row.locked}
+              dimmed={row.dimmed}
+              pending={row.pending}
+              onToggle={onToggle}
+            />
+          {/each}
+        </div>
+      {/if}
     {/if}
   </div>
 
-  {#if phase !== "failed"}
+  {#if phase !== "failed" && phase !== "clean-failed"}
     <footer class="foot">
       <div class="foot-inner">
         {#if phase === "scanning"}
@@ -293,6 +766,39 @@
               CANCEL
             </button>
           </div>
+        {:else if phase === "cleaning"}
+          <p class="hint"><span class="act">this cannot be cancelled</span></p>
+          <div class="actions">
+            <button
+              class="primary"
+              type="button"
+              bind:this={primaryButton}
+              disabled
+            >
+              <span aria-hidden="true">&gt;</span> {primaryLabel}
+            </button>
+          </div>
+        {:else if phase === "summary"}
+          <div class="actions">
+            {#if cleanResult?.dry_run}
+              <button
+                class="secondary"
+                type="button"
+                bind:this={backToResultsButton}
+                onclick={onBackToResults}
+              >
+                BACK TO RESULTS
+              </button>
+            {/if}
+            <button
+              class="secondary"
+              type="button"
+              bind:this={scanAgainButton}
+              onclick={onRescan}
+            >
+              SCAN AGAIN
+            </button>
+          </div>
         {:else}
           <p class="hint"><span class="key">space</span> <span class="act">toggle</span></p>
           <div class="actions">
@@ -304,25 +810,33 @@
             >
               RESCAN
             </button>
-            <span class="primary-wrap" title="Cleaning is not wired yet">
-              <button
-                class="primary"
-                type="button"
-                disabled
-                title="Cleaning is not wired yet"
-                aria-describedby="clean-not-wired"
-              >
-                <span aria-hidden="true">&gt;</span> FREE {formatBytes(selectedBytes)}
-              </button>
-              <span id="clean-not-wired" class="visually-hidden">
-                Cleaning is not wired yet
-              </span>
-            </span>
+            <button
+              class="primary"
+              type="button"
+              bind:this={primaryButton}
+              disabled={primaryDisabled}
+              onclick={openCleanDialog}
+            >
+              <span aria-hidden="true">&gt;</span> {primaryLabel}
+            </button>
           </div>
         {/if}
       </div>
     </footer>
   {/if}
+
+  <CleanDialog
+    open={dialogOpen}
+    {dryRun}
+    {binOnly}
+    categoryCount={selected.length}
+    totalBytes={selectedBytes}
+    {binItems}
+    items={selectedDetails}
+    onConfirm={confirmCleanDialog}
+    onClose={closeCleanDialog}
+    onClosed={handleDialogClosed}
+  />
 </main>
 
 <style>
@@ -382,6 +896,64 @@
     color: var(--accent);
   }
 
+  .dry {
+    margin-left: auto;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    cursor: pointer;
+  }
+
+  .dry-text {
+    font-size: 11px;
+    line-height: 14px;
+    letter-spacing: 0.1em;
+    color: var(--ink-50);
+    text-transform: uppercase;
+    white-space: nowrap;
+  }
+
+  .dry.on .dry-text {
+    color: var(--accent);
+  }
+
+  .dry-switch {
+    position: relative;
+    width: 28px;
+    height: 16px;
+    margin: 0;
+    padding: 0;
+    appearance: none;
+    border: 1px solid var(--line-strong);
+    background: transparent;
+    cursor: pointer;
+  }
+
+  .dry-switch::after {
+    content: "";
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 10px;
+    height: 10px;
+    background: var(--ink-50);
+  }
+
+  .dry-switch:checked {
+    border-color: var(--accent);
+    background: rgba(255, 92, 138, 0.16);
+  }
+
+  .dry-switch:checked::after {
+    left: 14px;
+    background: var(--accent);
+  }
+
+  .dry-switch:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 3px;
+  }
+
   .body {
     flex: 1;
     min-height: 0;
@@ -396,6 +968,10 @@
   .hero {
     flex: none;
     padding: 22px 0 16px;
+  }
+
+  .hero:focus {
+    outline: none;
   }
 
   .hero-label {
@@ -444,6 +1020,188 @@
     display: block;
     height: 100%;
     background: var(--accent);
+  }
+
+  .progress.indeterminate .progress-fill {
+    width: 28%;
+    animation: clean-slide 1.1s linear infinite;
+  }
+
+  @keyframes clean-slide {
+    from {
+      transform: translateX(-100%);
+    }
+    to {
+      transform: translateX(360%);
+    }
+  }
+
+  .summary {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding-bottom: 16px;
+  }
+
+  .summary-note {
+    margin: 8px 0 0;
+    font-size: 11px;
+    line-height: 18px;
+    color: var(--ink-50);
+  }
+
+  .summary-warning {
+    margin: 12px 0 0;
+    padding-left: 12px;
+    border-left: 2px solid var(--accent);
+    font-size: 11px;
+    line-height: 18px;
+    color: var(--fg);
+    max-width: 720px;
+  }
+
+  .summary-errors {
+    max-height: 170px;
+    margin-top: 16px;
+    padding: 10px 0;
+    overflow-y: auto;
+    border-top: 1px solid var(--line);
+    border-bottom: 1px solid var(--line);
+    max-width: 720px;
+  }
+
+  .summary-errors::-webkit-scrollbar {
+    width: 8px;
+  }
+
+  .summary-errors::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  .summary-errors::-webkit-scrollbar-thumb {
+    background: rgba(255, 255, 255, 0.18);
+  }
+
+  .summary-errors::-webkit-scrollbar-button {
+    display: none;
+    width: 0;
+    height: 0;
+  }
+
+  .errors-label {
+    margin: 0 0 6px;
+    font-size: 11px;
+    line-height: 14px;
+    letter-spacing: 0.14em;
+    color: var(--ink-45);
+  }
+
+  .error-group + .error-group {
+    margin-top: 10px;
+  }
+
+  .error-category {
+    margin: 0;
+    font-size: 11px;
+    line-height: 16px;
+    color: var(--ink-80);
+  }
+
+  .error-list {
+    margin: 2px 0 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .error-list li {
+    position: relative;
+    padding-left: 12px;
+    font-size: 11px;
+    line-height: 16px;
+    color: var(--ink-50);
+    overflow-wrap: anywhere;
+  }
+
+  .error-list li::before {
+    content: "·";
+    position: absolute;
+    left: 0;
+    color: var(--ink-45);
+  }
+
+  .error-failures {
+    margin: 2px 0 0;
+    padding-left: 12px;
+    font-size: 11px;
+    line-height: 16px;
+    color: var(--ink-45);
+  }
+
+  .log {
+    margin-top: 24px;
+    padding-top: 12px;
+    border-top: 1px solid var(--line);
+  }
+
+  .log-label {
+    margin: 0;
+    font-size: 11px;
+    line-height: 14px;
+    letter-spacing: 0.14em;
+    color: var(--ink-45);
+  }
+
+  .log-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 12px;
+    margin-top: 8px;
+  }
+
+  .log-path {
+    flex: 1;
+    min-width: 0;
+    color: var(--ink-80);
+    font-size: 11px;
+    line-height: 16px;
+    overflow-wrap: anywhere;
+    user-select: text;
+  }
+
+  .copy {
+    flex: none;
+  }
+
+  .copy-error {
+    margin: 8px 0 0;
+    font-size: 11px;
+    line-height: 16px;
+    color: var(--ink-50);
+  }
+
+  .summary::-webkit-scrollbar {
+    width: 8px;
+  }
+
+  .summary::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  .summary::-webkit-scrollbar-thumb {
+    background: rgba(255, 255, 255, 0.18);
+  }
+
+  .summary::-webkit-scrollbar-button {
+    display: none;
+    width: 0;
+    height: 0;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .progress.indeterminate .progress-fill {
+      animation: none;
+      transform: none;
+    }
   }
 
   .list {
@@ -559,35 +1317,44 @@
     outline-offset: 3px;
   }
 
-  .primary-wrap {
-    display: flex;
-  }
-
   .primary {
-    width: 168px;
+    width: 196px;
     display: inline-flex;
     align-items: center;
     justify-content: center;
     gap: 8px;
-    padding: 0 14px;
+    padding: 0 12px;
+    border: 1px solid transparent;
+  }
+
+  .primary:disabled {
     color: var(--ink-35);
     background: rgba(255, 255, 255, 0.05);
-    border: 1px solid var(--line);
+    border-color: var(--line);
     cursor: default;
     pointer-events: none;
   }
 
-  .visually-hidden {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    padding: 0;
-    margin: -1px;
-    overflow: hidden;
-    clip: rect(0 0 0 0);
-    clip-path: inset(50%);
-    white-space: nowrap;
-    border: 0;
+  .primary:not(:disabled) {
+    color: #000000;
+    background: var(--accent);
+    border-color: var(--accent);
+    cursor: pointer;
+  }
+
+  .primary:not(:disabled):hover {
+    background: #ff7ba1;
+    border-color: #ff7ba1;
+  }
+
+  .primary:not(:disabled):active {
+    background: #ff4a7d;
+    border-color: #ff4a7d;
+  }
+
+  .primary:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 3px;
   }
 
   .failure {
@@ -615,7 +1382,10 @@
     white-space: pre-wrap;
   }
 
-  .failure .secondary {
+  .failure-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
     margin-top: 20px;
   }
 

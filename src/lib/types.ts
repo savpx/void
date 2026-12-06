@@ -40,4 +40,49 @@ export interface ScanProgress {
   total: number;
 }
 
-export type ResultsPhase = "scanning" | "results" | "failed";
+export interface CleanRequest {
+  category_ids: string[];
+  dry_run: boolean;
+  confirmed: boolean;
+}
+
+export interface CleanCategoryResult {
+  category_id: string;
+  bytes: number;
+  files: number;
+  moved: number;
+  failed: number;
+  permanent_deleted: number;
+  skipped: number;
+  bytes_moved: number;
+  permanent: boolean;
+  errors: string[];
+}
+
+export interface CleanResult {
+  dry_run: boolean;
+  moved: number;
+  failed: number;
+  permanent_deleted: number;
+  skipped: number;
+  bytes_moved: number;
+  log_path: string;
+  categories: CleanCategoryResult[];
+  aborted: boolean;
+}
+
+export interface CleanProgress {
+  category_id: string;
+  done_files: number;
+  done_bytes: number;
+  total_files: number;
+  total_bytes: number;
+}
+
+export type ResultsPhase =
+  | "scanning"
+  | "results"
+  | "failed"
+  | "cleaning"
+  | "summary"
+  | "clean-failed";
