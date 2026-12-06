@@ -1,111 +1,106 @@
-# Void
+<p align="center">
+  <img src="assets/icon/void-icon-1024.png" width="96" alt="Void">
+</p>
 
-Void is a minimal, user-space disk cleanup tool for Windows. It is meant to
-scan a fixed whitelist of user-level locations, show how much space can be
-reclaimed and why each category is safe, and delete only after the user
-confirms. Normally files are moved to the Recycle Bin; when the bin cannot hold
-a file, the shell may delete it permanently and Void reports that outcome
-instead of calling it a move.
+<h1 align="center">Void</h1>
 
-## Status
+<p align="center">
+  A fast, safe, user-space Windows disk cleaner: no admin, no telemetry,
+  and normal cleans move files to the Recycle Bin.
+</p>
 
-Early scaffolding. The repository contains the Tauri 2 + Svelte 5 + TypeScript
-shell, the idle screen, a read-only scanner core and the `scan`, `cancel_scan`,
-`categories` and `clean` Tauri commands. The idle screen loads the category
-list and starts a scan on click or Enter; the results screen shows the real
-per-category sizes, file counts, skipped counts and scan errors, and a running
-scan can be cancelled.
+<p align="center">
+  <a href="https://github.com/savpx/void/releases/latest">
+    <img src="https://img.shields.io/badge/Download-void--1.0.0--windows--x64-ff5c8a?style=flat-square" alt="Download Void 1.0.0 for Windows x64">
+  </a>
+</p>
 
-The results screen is wired to the cleaner (`clean`). A real clean requires
-explicit confirmation and normally moves files to the Recycle Bin in bounded
-batches with a per-run log. Only files are moved: directories that become empty
-are left in place. The `recycle_bin` category empties the bin permanently and
-cannot be combined with any other category in one request, because emptying
-after a recycle would destroy the files just moved there. A dry run only counts
-what would be moved or what emptying the Recycle Bin would destroy; it deletes
-nothing and creates no log.
+<p align="center">
+  <a href="https://github.com/savpx/void/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/savpx/void/ci.yml?branch=main&amp;style=flat-square&amp;label=CI" alt="CI status"></a>
+  <img src="https://img.shields.io/badge/license-GPL--3.0--only-ff5c8a?style=flat-square" alt="GPL-3.0-only">
+  <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-111111?style=flat-square" alt="Windows 10/11 x64">
+  <img src="https://img.shields.io/github/v/release/savpx/void?style=flat-square&amp;label=latest" alt="Latest release">
+</p>
 
-Deletions are recoverable in the normal case, but a move is not guaranteed to
-stay recoverable: if the Recycle Bin is disabled, full or on a volume that does
-not support it, the Windows shell may delete a file permanently. Void reports
-that file as permanently deleted, never as moved.
+<p align="center">
+  <img src="docs/demo.gif" width="900" alt="Void: scan, toggle dry run, preview the confirmation dialog and see the would-move summary">
+</p>
 
-The product scope and safety rules are defined in [SPEC.md](SPEC.md).
+## What it does
 
-## Safety principles
+- Scans ten fixed user-space locations: temporary files, error reports, crash dumps, browser caches, chat and package caches, the Recycle Bin and thumbnails.
+- Shows the real size, file count, skipped items and read errors for every category.
+- Dry run counts what would move or be destroyed without writing, deleting or creating a log.
+- Moves confirmed files to the Recycle Bin and writes one log per real clean. The Recycle Bin category is permanently destructive.
 
-These design rules are enforced by the scanner and cleaner:
+## Screenshots
 
-- Whitelist only. Void only looks at a fixed list of user-level locations.
-- Nothing is deleted without an explicit user action.
-- Deletions normally go to the Recycle Bin and stay recoverable. If the bin
-  cannot hold a file, the shell may delete it permanently; Void reports it as
-  permanently deleted, not as a move.
-- No administrator rights and no UAC prompt.
-- No telemetry, no network access at runtime, no background service.
+| Results | Confirmation | Dry run |
+| --- | --- | --- |
+| <a href="docs/screenshots/results.png"><img src="docs/screenshots/results.png" width="300" alt="Void scan results with real sizes and file counts"></a> | <a href="docs/screenshots/dialog.png"><img src="docs/screenshots/dialog.png" width="300" alt="Void confirmation dialog"></a> | <a href="docs/screenshots/dry-run.png"><img src="docs/screenshots/dry-run.png" width="300" alt="Void dry-run summary showing WOULD MOVE"></a> |
+| Real sizes, file counts, skips and read errors. | Nothing is moved until you confirm; the Recycle Bin caveat is shown. | `WOULD MOVE`: the app counts what would happen and deletes nothing. |
 
-The finished app must never touch system directories such as `C:\Windows`,
-`Program Files`, drive roots or personal folders.
+## Install
 
-## Requirements
+1. Download `void-1.0.0-windows-x64.zip` from the [latest release](https://github.com/savpx/void/releases/latest).
+2. Extract the zip anywhere you can write to.
+3. Run `Void.exe`.
 
-- Windows 10 1809 or newer, or Windows 11, x64.
-- [Node.js](https://nodejs.org/) 20.19+ or 22.12+.
-- [Rust](https://www.rust-lang.org/tools/install) stable with the MSVC toolchain.
-- Visual Studio Build Tools with the "Desktop development with C++" workload
-  (the MSVC linker and the Windows SDK).
-- WebView2 Evergreen runtime (preinstalled on supported Windows versions).
+> **Windows SmartScreen:** the build is unsigned, so Windows may show "Windows protected your PC". Click **More info** -> **Run anyway**. The source is public and each release ships SHA-256 checksums.
 
-## Build and run
+v1.0 is a portable build: no installer, no auto-update, no elevated or system-wide cleaning, and English UI only.
+
+## Safety
+
+- Fixed whitelist of ten user-space locations. Personal folders and Windows system paths are never touched.
+- Normal cleans move files to the Recycle Bin; they stay recoverable until the bin is emptied.
+- For normal categories, permanent deletion happens only when the Recycle Bin cannot hold a file, and Void always reports it as permanent.
+- The Recycle Bin category is permanently destructive and cannot be combined with other categories.
+- No administrator rights, no UAC prompt, no telemetry and no network access at runtime.
+- Dry runs never write, delete or create a log.
+
+## FAQ
+
+**Is it safe?**
+
+Void scans a fixed whitelist. Normal cleans move files to the Recycle Bin; for a normal category, permanent deletion only happens when the bin cannot hold a file, and is reported. The Recycle Bin category is permanently destructive.
+
+**Which Windows versions does it support, and do I need admin?**
+
+Windows 10 1809 or newer and Windows 11, x64, with the WebView2 Evergreen runtime. No admin rights or UAC prompt are needed.
+
+**Why does Windows warn about the download?**
+
+The build is unsigned, so SmartScreen may warn the first time. Use **More info** -> **Run anyway** only if you trust the download. The source is public and releases include SHA-256 checksums.
+
+**Does it phone home?**
+
+No. Void has no telemetry and makes no network calls at runtime.
+
+**Where are the logs?**
+
+A real clean writes one log per run to `%LOCALAPPDATA%\Void\logs`; the newest ten are kept. Dry runs create no log.
+
+## Build from source
+
+Requires Node.js 20.19+ (or 22.12+), Rust stable with the MSVC toolchain, Visual Studio Build Tools with the Desktop C++ workload, and the WebView2 Evergreen runtime.
 
 ```powershell
-npm install
-npm run tauri dev
-```
-
-Build the desktop application:
-
-```powershell
+npm ci
 npm run tauri build
 ```
 
-`npm run build` builds only the frontend bundle into `dist/`.
+## License
 
-## Checks
+Void is licensed under [GPL-3.0-only](LICENSE).
 
-```powershell
-npm run check
-npm run build
-cargo fmt --check        # run inside src-tauri
-cargo clippy --all-targets -- -D warnings
-cargo test
-```
-
-The same checks run on `windows-latest` in GitHub Actions.
-
-## Project layout
-
-```
-src/                  Svelte frontend
-src-tauri/            Tauri application and Rust crate
-src-tauri/src/        Rust crate: scanner, Tauri commands, entry point
-.github/workflows/    CI
-SPEC.md               Approved product specification
-```
+The UI uses [Departure Mono](https://departuremono.com/) by Helena Zhang, licensed under the [SIL Open Font License 1.1](licenses/DepartureMono-OFL.txt).
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md). Please report security issues
-privately as described in [SECURITY.md](SECURITY.md).
+See [CONTRIBUTING.md](CONTRIBUTING.md).
 
-## License
+## Security
 
-Void is free software, licensed under the GNU General Public License, version 3
-only (GPL-3.0-only). You may redistribute and modify it under those terms.
-There is no warranty, to the extent permitted by law.
+Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
 
-Copyright (C) 2026 savpx. The full license text is in [LICENSE](LICENSE).
-
-The frontend uses [Departure Mono](https://departuremono.com/) by Helena Zhang,
-licensed under the SIL Open Font License 1.1. See
-[licenses/DepartureMono-OFL.txt](licenses/DepartureMono-OFL.txt).
