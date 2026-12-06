@@ -1,0 +1,453 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="dark" />
+    <title>Void - idle + janitor preview</title>
+    <style>
+      @font-face {
+        font-family: "Departure Mono";
+        src: url("DepartureMono-Regular.woff2") format("woff2");
+        font-weight: 400;
+        font-style: normal;
+        font-display: block;
+      }
+
+      :root {
+        --bg: #000000;
+        --fg: #ffffff;
+        --accent: #ff5c8a;
+        --ink-55: rgba(255, 255, 255, 0.55);
+        --ink-50: rgba(255, 255, 255, 0.5);
+        --ink-45: rgba(255, 255, 255, 0.45);
+        --surface: rgba(255, 255, 255, 0.04);
+        --surface-hover: rgba(255, 255, 255, 0.06);
+        --surface-active: rgba(255, 255, 255, 0.08);
+      }
+
+      *,
+      *::before,
+      *::after {
+        box-sizing: border-box;
+        border-radius: 0;
+      }
+
+      html,
+      body {
+        height: 100%;
+        margin: 0;
+        background: #000000;
+      }
+
+      body {
+        overflow: hidden;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        color: var(--fg);
+        font-family: "Departure Mono", "Cascadia Mono", Consolas, monospace;
+        font-size: 11px;
+        line-height: 14px;
+        font-weight: 400;
+        font-synthesis: none;
+        user-select: none;
+      }
+
+      /* The mockup is a fixed 900 x 600 window, exactly like the target screen. */
+      .canvas {
+        position: relative;
+        width: 900px;
+        height: 600px;
+        overflow: hidden;
+        background: var(--bg);
+      }
+
+      .stage {
+        position: relative;
+        height: 100%;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+
+      .idle {
+        position: relative;
+        z-index: 3;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        margin-bottom: 88px;
+      }
+
+      .wordmark {
+        margin: 0;
+        font-size: 143px;
+        line-height: 1;
+        font-weight: 400;
+        letter-spacing: -0.02em;
+        color: var(--fg);
+        white-space: nowrap;
+        user-select: none;
+      }
+
+      .wordmark-dim {
+        color: var(--ink-45);
+      }
+
+      .bar {
+        width: 88px;
+        height: 2px;
+        margin-top: -10px;
+        background: var(--accent);
+      }
+
+      .status {
+        margin: 10px 0 0;
+        font-size: 11px;
+        line-height: 14px;
+        letter-spacing: 0.12em;
+        color: var(--ink-55);
+        white-space: nowrap;
+      }
+
+      .version {
+        color: var(--ink-55);
+      }
+
+      .sep {
+        color: var(--ink-50);
+      }
+
+      .locations {
+        color: var(--accent);
+      }
+
+      .scanonly {
+        color: var(--ink-45);
+      }
+
+      .scan {
+        margin-top: 36px;
+        width: 460px;
+        height: 55px;
+        display: flex;
+        align-items: center;
+        padding: 0 20px 0 18px;
+        font: inherit;
+        font-size: 22px;
+        line-height: 1;
+        font-weight: 400;
+        color: var(--fg);
+        background: var(--surface);
+        border: 0;
+        border-left: 2px solid var(--accent);
+        text-align: left;
+        cursor: pointer;
+      }
+
+      .prompt {
+        color: var(--accent);
+      }
+
+      .action {
+        margin-left: 11px;
+      }
+
+      .hint {
+        margin-left: auto;
+        font-size: 11px;
+        line-height: 14px;
+        letter-spacing: normal;
+        color: var(--ink-50);
+        white-space: nowrap;
+      }
+
+      .scan:hover {
+        background: var(--surface-hover);
+      }
+
+      .scan:hover .hint {
+        color: var(--ink-55);
+      }
+
+      .scan:focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 3px;
+      }
+
+      .scan:active {
+        background: var(--surface-active);
+      }
+
+      .footer {
+        position: absolute;
+        z-index: 1;
+        left: 20px;
+        bottom: 20px;
+        margin: 0;
+        font-size: 11px;
+        line-height: 14px;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+        white-space: nowrap;
+      }
+
+      .footer .key {
+        color: var(--ink-55);
+      }
+
+      .footer .act {
+        color: var(--ink-50);
+      }
+
+      /* ---------------------------------------------------------------- */
+      /* Janitor: 32 x 32 logical pixels, exported at 3x (96px on screen). */
+      /* ---------------------------------------------------------------- */
+
+      .janitor {
+        position: absolute;
+        z-index: 2;
+        right: -96px;
+        bottom: 18px;
+        width: 96px;
+        height: 96px;
+        pointer-events: none;
+        will-change: transform;
+        animation: janitorPath 16.65s linear infinite 2s;
+      }
+
+      .janitor-flip {
+        position: absolute;
+        inset: 0;
+        transform-origin: 50% 50%;
+        animation: janitorFace 16.65s step-end infinite 2s;
+      }
+
+      .sprite {
+        position: absolute;
+        inset: 0;
+        opacity: 0;
+        background-repeat: no-repeat;
+        image-rendering: pixelated;
+      }
+
+      .sprite-idle {
+        background-image: url("janitor-idle@3x.png");
+        background-size: 192px 96px;
+        animation:
+          idleFrames 1.8s steps(2) infinite 2s,
+          showIdle 16.65s step-end infinite 2s;
+      }
+
+      .sprite-walk {
+        background-image: url("janitor-walk@3x.png");
+        background-size: 384px 96px;
+        animation:
+          walkFrames 2.4s steps(4) infinite 2s,
+          showWalk 16.65s step-end infinite 2s;
+      }
+
+      .sprite-sweep {
+        background-image: url("janitor-sweep@3x.png");
+        background-size: 288px 96px;
+        animation:
+          sweepFrames 1.5s step-end infinite 8s,
+          showSweep 16.65s step-end infinite 2s;
+      }
+
+      /* Walk in: 0 - 6s. Sweep: 6 - 10.5s. Walk back: 10.5 - 16.5s.
+         Hidden gap: 16.5 - 16.65s. The 2s entrance delay is outside this. */
+      @keyframes janitorPath {
+        0% {
+          transform: translateX(0);
+        }
+        36.036% {
+          transform: translateX(-600px);
+        }
+        63.063% {
+          transform: translateX(-600px);
+        }
+        99.099% {
+          transform: translateX(0);
+        }
+        100% {
+          transform: translateX(0);
+        }
+      }
+
+      @keyframes janitorFace {
+        0% {
+          transform: scaleX(1);
+        }
+        63.063% {
+          transform: scaleX(-1);
+        }
+        100% {
+          transform: scaleX(-1);
+        }
+      }
+
+      @keyframes walkFrames {
+        from {
+          background-position: 0 0;
+        }
+        to {
+          background-position: -384px 0;
+        }
+      }
+
+      @keyframes sweepFrames {
+        0% {
+          background-position: 0 0;
+        }
+        40% {
+          background-position: -96px 0;
+        }
+        80% {
+          background-position: -192px 0;
+        }
+        100% {
+          background-position: -192px 0;
+        }
+      }
+
+      @keyframes idleFrames {
+        from {
+          background-position: 0 0;
+        }
+        to {
+          background-position: -192px 0;
+        }
+      }
+
+      @keyframes showWalk {
+        0% {
+          opacity: 1;
+        }
+        36.036% {
+          opacity: 0;
+        }
+        63.063% {
+          opacity: 1;
+        }
+        99.099% {
+          opacity: 0;
+        }
+        100% {
+          opacity: 0;
+        }
+      }
+
+      @keyframes showSweep {
+        0% {
+          opacity: 0;
+        }
+        36.035% {
+          opacity: 0;
+        }
+        36.036% {
+          opacity: 1;
+        }
+        63.062% {
+          opacity: 1;
+        }
+        63.063% {
+          opacity: 0;
+        }
+        100% {
+          opacity: 0;
+        }
+      }
+
+      @keyframes showIdle {
+        0% {
+          opacity: 0;
+        }
+        99.098% {
+          opacity: 0;
+        }
+        99.099% {
+          opacity: 1;
+        }
+        100% {
+          opacity: 1;
+        }
+      }
+
+      @keyframes reducedAppear {
+        from {
+          opacity: 0;
+        }
+        to {
+          opacity: 1;
+        }
+      }
+
+      html.is-paused .janitor,
+      html.is-paused .janitor * {
+        animation-play-state: paused !important;
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        .janitor {
+          transform: translateX(-600px);
+          opacity: 0;
+          animation: reducedAppear 1ms linear 2s forwards;
+        }
+
+        .janitor-flip,
+        .sprite {
+          animation: none !important;
+        }
+
+        .sprite {
+          opacity: 0;
+        }
+
+        .sprite-idle {
+          opacity: 1;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="canvas">
+      <main class="stage">
+        <div class="idle">
+          <h1 class="wordmark" aria-label="Void">V<span class="wordmark-dim">O</span>ID</h1>
+          <div class="bar" aria-hidden="true"></div>
+
+          <p class="status">
+            <span class="version">v0.1.0</span><span class="sep"> · </span><span class="locations">10 LOCATIONS</span><span class="sep"> · </span><span class="scanonly">SCAN ONLY</span>
+          </p>
+
+          <button class="scan" type="button" aria-label="Scan for reclaimable space">
+            <span class="prompt" aria-hidden="true">&gt;</span>
+            <span class="action">scan</span>
+            <span class="hint">click or enter</span>
+          </button>
+        </div>
+
+        <p class="footer"><span class="key">ENTER</span> <span class="act">SCAN</span></p>
+
+        <div class="janitor" aria-hidden="true">
+          <div class="janitor-flip">
+            <div class="sprite sprite-idle"></div>
+            <div class="sprite sprite-walk"></div>
+            <div class="sprite sprite-sweep"></div>
+          </div>
+        </div>
+      </main>
+    </div>
+
+    <script>
+      // Decorative only: stop the loop while the tab is hidden.
+      const setPaused = () => {
+        document.documentElement.classList.toggle("is-paused", document.hidden);
+      };
+      document.addEventListener("visibilitychange", setPaused);
+      setPaused();
+    </script>
+  </body>
+</html>
