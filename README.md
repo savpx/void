@@ -8,8 +8,9 @@ to the Recycle Bin.
 ## Status
 
 Early scaffolding. The repository currently contains the Tauri 2 + Svelte 5 +
-TypeScript shell, the idle screen and project documentation. There is no
-scanner, no cleaner and no Tauri command yet. Nothing is deleted by this code.
+TypeScript shell, the idle screen, a read-only scanner core and the `scan` /
+`cancel_scan` Tauri commands. There is no cleaner yet and nothing is deleted by
+this code. The idle screen does not call the scanner yet.
 
 The product scope and safety rules are defined in [SPEC.md](SPEC.md).
 
@@ -67,7 +68,7 @@ The same checks run on `windows-latest` in GitHub Actions.
 ```
 src/                  Svelte frontend
 src-tauri/            Tauri application and Rust crate
-src-tauri/src/        Rust entry point (no commands yet)
+src-tauri/src/        Rust crate: scanner, Tauri commands, entry point
 .github/workflows/    CI
 SPEC.md               Approved product specification
 ```
