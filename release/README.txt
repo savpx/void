@@ -1,4 +1,4 @@
-Void 1.0.0 - portable Windows x64 build
+Void @VOID_VERSION@ - portable Windows x64 build
 =======================================
 
 Void is a minimal, user-space disk cleanup tool for Windows. It scans a fixed

@@ -43,10 +43,16 @@ jobs:
         run: npm run tauri build -- --no-bundle
 
       - name: Build portable archive
+        id: package
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $zipName = "void-${{ github.ref_name }}-windows-x64.zip"
+          $version = "${{ github.ref_name }}" -replace "^v", ""
+          if ([string]::IsNullOrWhiteSpace($version)) {
+            throw "Tag name does not contain a version."
+          }
+          $zipName = "void-$version-windows-x64.zip"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "zip_name=$zipName"
           $staging = Join-Path $env:RUNNER_TEMP "void-release"
           if (Test-Path $staging) { Remove-Item $staging -Recurse -Force }
           New-Item -ItemType Directory -Path $staging -Force | Out-Null
@@ -56,10 +62,17 @@ jobs:
           $exeHash = (Get-FileHash (Join-Path $staging "void.exe") -Algorithm SHA256).Hash.ToLowerInvariant()
           $readmePath = Join-Path $staging "README.txt"
           $readme = Get-Content $readmePath -Raw -Encoding utf8
+          if (-not $readme.Contains("@VOID_VERSION@")) {
+            throw "README.txt is missing the @VOID_VERSION@ placeholder."
+          }
           if (-not $readme.Contains("@VOID_SHA256@")) {
             throw "README.txt is missing the @VOID_SHA256@ placeholder."
           }
+          $readme = $readme.Replace("@VOID_VERSION@", $version)
           $readme = $readme.Replace("@VOID_SHA256@", $exeHash)
+          if ($readme.Contains("@VOID_VERSION@") -or $readme.Contains("@VOID_SHA256@")) {
+            throw "README.txt still contains an unresolved placeholder."
+          }
           [System.IO.File]::WriteAllText($readmePath, $readme, [System.Text.UTF8Encoding]::new($false))
 
           Compress-Archive -Path (Join-Path $staging "*") -DestinationPath $zipName -CompressionLevel Optimal
@@ -69,7 +82,7 @@ jobs:
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v2
         with:
-          subject-path: void-${{ github.ref_name }}-windows-x64.zip
+          subject-path: ${{ steps.package.outputs.zip_name }}
 
       - name: Create GitHub release
         uses: softprops/action-gh-release@v2
@@ -79,7 +92,7 @@ jobs:
           body: |
             Portable Windows x64 build of Void.
 
-            Download `void-${{ github.ref_name }}-windows-x64.zip`, extract it,
+            Download `${{ steps.package.outputs.zip_name }}`, extract it,
             and run `void.exe`. No installer or administrator rights are needed.
 
             Windows SmartScreen may warn because this build is not code-signed.
@@ -88,11 +101,11 @@ jobs:
             Verify the download against `SHA256SUMS`:
 
             ```powershell
-            Get-FileHash .\void-${{ github.ref_name }}-windows-x64.zip -Algorithm SHA256
+            Get-FileHash .\${{ steps.package.outputs.zip_name }} -Algorithm SHA256
             ```
 
             Source: https://github.com/savpx/void
             License: GPL-3.0-only.
           files: |
-            void-${{ github.ref_name }}-windows-x64.zip
+            ${{ steps.package.outputs.zip_name }}
             SHA256SUMS
