@@ -28,6 +28,10 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "publisher": "savpx",
+    "copyright": "Copyright (c) 2026 savpx",
+    "shortDescription": "A fast, safe, user-space Windows disk cleaner",
+    "category": "Utility",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

@@ -4,12 +4,15 @@ Void @VOID_VERSION@ - portable Windows x64 build
 Void is a minimal, user-space disk cleanup tool for Windows. It scans a fixed
 whitelist of user-level locations, shows how much space can be reclaimed and
 why each category is safe, and deletes only after you confirm. Files normally go
-to the Recycle Bin, so they can be restored until the bin is emptied.
+to the Recycle Bin, so they can be restored until the bin is emptied. If the bin
+cannot hold a file (for example, it is disabled, full, or on a volume that does
+not support it), Windows may delete the file permanently. Void reports that file
+as permanently deleted.
 
 How to run
 ----------
 1. Extract the zip to a folder you can write to.
-2. Double-click void.exe.
+2. Double-click Void.exe.
 
 No installer is needed. Void does not require administrator rights and does not
 show a UAC prompt.
@@ -20,7 +23,7 @@ WebView2 is preinstalled on supported Windows versions.
 Windows SmartScreen
 -------------------
 This build is not code-signed, so Windows SmartScreen may show a warning the
-first time you run it. If you trust the download, click "More info → Run anyway".
+first time you run it. If you trust the download, click "More info -> Run anyway".
 Do not run a copy from an unknown source.
 
 Logs
@@ -33,7 +36,7 @@ Dry runs do not create a log. Void keeps the newest ten logs.
 
 Checksum
 --------
-SHA-256 (void.exe): @VOID_SHA256@
+SHA-256 (Void.exe): @VOID_SHA256@
 
 The SHA256SUMS file next to the zip contains the SHA-256 of the zip itself.
 

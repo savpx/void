@@ -36,6 +36,26 @@ jobs:
         with:
           workspaces: src-tauri
 
+      - name: Verify tag version
+        id: version
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = "${{ github.ref_name }}" -replace "^v", ""
+          if ([string]::IsNullOrWhiteSpace($version)) {
+            throw "Tag name does not contain a version."
+          }
+          $packageVersion = (Get-Content "package.json" -Raw | ConvertFrom-Json).version
+          $metadata = cargo metadata --no-deps --locked --format-version 1 --manifest-path "src-tauri/Cargo.toml" | ConvertFrom-Json
+          $cargoVersion = ($metadata.packages | Where-Object { $_.name -eq "void" }).version
+          if ($version -ne $packageVersion) {
+            throw "Tag version '$version' does not match package.json version '$packageVersion'."
+          }
+          if ($version -ne $cargoVersion) {
+            throw "Tag version '$version' does not match src-tauri/Cargo.toml version '$cargoVersion'."
+          }
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "value=$version"
+
       - name: Install frontend dependencies
         run: npm ci
 
@@ -47,19 +67,16 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $version = "${{ github.ref_name }}" -replace "^v", ""
-          if ([string]::IsNullOrWhiteSpace($version)) {
-            throw "Tag name does not contain a version."
-          }
+          $version = "${{ steps.version.outputs.value }}"
           $zipName = "void-$version-windows-x64.zip"
           Add-Content -Path $env:GITHUB_OUTPUT -Value "zip_name=$zipName"
           $staging = Join-Path $env:RUNNER_TEMP "void-release"
           if (Test-Path $staging) { Remove-Item $staging -Recurse -Force }
           New-Item -ItemType Directory -Path $staging -Force | Out-Null
-          Copy-Item "src-tauri/target/release/void.exe" (Join-Path $staging "void.exe")
+          Copy-Item "src-tauri/target/release/void.exe" (Join-Path $staging "Void.exe")
           Copy-Item "release/README.txt" (Join-Path $staging "README.txt")
 
-          $exeHash = (Get-FileHash (Join-Path $staging "void.exe") -Algorithm SHA256).Hash.ToLowerInvariant()
+          $exeHash = (Get-FileHash (Join-Path $staging "Void.exe") -Algorithm SHA256).Hash.ToLowerInvariant()
           $readmePath = Join-Path $staging "README.txt"
           $readme = Get-Content $readmePath -Raw -Encoding utf8
           if (-not $readme.Contains("@VOID_VERSION@")) {
@@ -93,10 +110,10 @@ jobs:
             Portable Windows x64 build of Void.
 
             Download `${{ steps.package.outputs.zip_name }}`, extract it,
-            and run `void.exe`. No installer or administrator rights are needed.
+            and run `Void.exe`. No installer or administrator rights are needed.
 
             Windows SmartScreen may warn because this build is not code-signed.
-            If you trust the download, click **More info → Run anyway**.
+            If you trust the download, click **More info -> Run anyway**.
 
             Verify the download against `SHA256SUMS`:
 

@@ -2,11 +2,11 @@
 
 ## Supported versions
 
-Void is in early scaffolding. Only the latest published version is supported.
+Only the latest published v1.0.x release is supported.
 
 | Version | Supported |
 | --- | --- |
-| 0.1.x | Yes |
+| 1.0.x | Yes |
 
 ## Reporting a vulnerability
 
@@ -28,7 +28,8 @@ a reasonable amount of time to fix the issue before disclosing it publicly.
 Void is a user-level Windows application. Issues that are especially relevant:
 
 - a path outside the approved whitelist being scanned or deleted,
-- deletion that is not recoverable through the Recycle Bin,
+- permanent deletion that is not reported as permanent when the Recycle Bin
+  cannot hold a file,
 - an elevation or privilege-escalation path,
 - reading or transmitting personal data,
 - network access at runtime.
