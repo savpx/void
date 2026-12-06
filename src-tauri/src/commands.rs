@@ -4,9 +4,43 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 
-use crate::scanner::{KnownFolders, PROGRESS_INTERVAL, RealFs, ScanResult, scan_all};
+use crate::scanner::{
+    CATEGORIES, CategoryDef, KnownFolders, PROGRESS_INTERVAL, RealFs, Risk, ScanResult, scan_all,
+};
+
+/// Serialized category metadata exposed to the frontend.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CategoryInfo {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub risk: String,
+    pub default_selected: bool,
+}
+
+impl From<&CategoryDef> for CategoryInfo {
+    fn from(def: &CategoryDef) -> Self {
+        Self {
+            id: def.id.to_string(),
+            name: def.name.to_string(),
+            description: def.description.to_string(),
+            risk: match def.risk {
+                Risk::Safe => "safe".to_string(),
+                Risk::Caution => "caution".to_string(),
+            },
+            default_selected: def.default_selected,
+        }
+    }
+}
+
+/// Return the fixed category registry in display order.
+#[tauri::command]
+pub fn categories() -> Vec<CategoryInfo> {
+    CATEGORIES.iter().map(CategoryInfo::from).collect()
+}
 
 /// Shared state for the currently running scan.
 #[derive(Debug, Default)]
@@ -138,5 +172,24 @@ mod tests {
         worker.join().expect("worker joined");
         assert!(!state.running.load(Ordering::SeqCst));
         assert!(begin_scan(&state).is_ok());
+    }
+
+    #[test]
+    fn categories_command_matches_the_registry() {
+        let result = categories();
+
+        assert_eq!(result.len(), 10);
+        assert_eq!(result.len(), CATEGORIES.len());
+
+        let ids: Vec<&str> = result.iter().map(|category| category.id.as_str()).collect();
+        let registry_ids: Vec<&str> = CATEGORIES.iter().map(|category| category.id).collect();
+        assert_eq!(ids, registry_ids);
+
+        assert!(
+            result
+                .iter()
+                .any(|category| category.risk == "caution" && !category.default_selected),
+            "at least one category must be cautionary and unselected by default"
+        );
     }
 }
