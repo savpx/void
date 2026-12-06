@@ -50,5 +50,6 @@ Use a short English subject with a conventional prefix, for example
 
 ## License
 
-By contributing you agree that your contribution is licensed under the MIT
-license, as described in [LICENSE](LICENSE).
+By contributing you agree that your contribution is licensed under the GNU
+General Public License, version 3 only (GPL-3.0-only), as described in
+[LICENSE](LICENSE).

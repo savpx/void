@@ -8,7 +8,7 @@ to the Recycle Bin.
 ## Status
 
 Early scaffolding. The repository currently contains the Tauri 2 + Svelte 5 +
-TypeScript shell, a placeholder window and project documentation. There is no
+TypeScript shell, the idle screen and project documentation. There is no
 scanner, no cleaner and no Tauri command yet. Nothing is deleted by this code.
 
 The product scope and safety rules are defined in [SPEC.md](SPEC.md).
@@ -79,4 +79,12 @@ privately as described in [SECURITY.md](SECURITY.md).
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+Void is free software, licensed under the GNU General Public License, version 3
+only (GPL-3.0-only). You may redistribute and modify it under those terms.
+There is no warranty, to the extent permitted by law.
+
+Copyright (C) 2026 savpx. The full license text is in [LICENSE](LICENSE).
+
+The frontend uses [Departure Mono](https://departuremono.com/) by Helena Zhang,
+licensed under the SIL Open Font License 1.1. See
+[licenses/DepartureMono-OFL.txt](licenses/DepartureMono-OFL.txt).

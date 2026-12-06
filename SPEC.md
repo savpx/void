@@ -2,7 +2,7 @@
 
 **Status:** approved v1 scope
 **Owner:** savpx
-**License:** MIT
+**License:** GPL-3.0-only
 
 ## 1. What Void is
 
@@ -48,7 +48,7 @@ Void is deliberately small in scope. It does not clean the registry, does not
 | Privileges | User-level only, never elevated in v1 |
 | Deletion | Recycle Bin, never permanent delete |
 | Flow | Scan -> review -> confirm -> clean |
-| License | MIT, with the project name and logo kept as a trademark |
+| License | GPL-3.0-only, with the project name and logo kept as a trademark |
 | Telemetry | None |
 
 ## 6. Product principles
@@ -226,12 +226,24 @@ struct CleanResult {
 
 ## 14. Distribution
 
-- GitHub Releases with `void-<version>-windows-x64.zip` containing `Void.exe`
-  and a short `README.txt` with the SmartScreen explanation.
-- `SHA256SUMS` for every release.
-- A link to the VirusTotal report for the exact build in the release notes.
-- Build provenance via GitHub artifact attestations.
-- No code signing at first. SignPath Foundation is a possible later step.
+- v1.0: primary artifact is `void-<version>-windows-x64.zip` containing
+  `Void.exe` and a short `README.txt` with the SmartScreen explanation and the
+  checksum. No installer in v1.0.
+- Every release also ships `SHA256SUMS`, a link to the VirusTotal report for the
+  exact build, and GitHub build provenance.
+- v1.1: NSIS per-user installer, no administrator rights and no UAC, installs
+  under `%LOCALAPPDATA%\Void`, adds a Start Menu shortcut and an uninstaller,
+  and upgrades in place, removing files from the previous version.
+- User settings and logs live in `%LOCALAPPDATA%\Void`, outside the install
+  directory, so upgrades and uninstalls do not touch them. The uninstaller asks
+  whether to keep or delete them.
+- v1.2: auto-update through `tauri-plugin-updater`. Update artifacts are signed
+  with a minisign key; the private key lives only in CI secrets and never in the
+  repository; the app rejects unsigned or invalid updates.
+- The portable ZIP stays as a secondary artifact for users who do not want an
+  installation.
+- No Authenticode code signing at first. The SmartScreen warning on first
+  download is expected. SignPath Foundation is a later step.
 
 ## 15. Testing
 
@@ -245,6 +257,8 @@ struct CleanResult {
 
 ## 16. Roadmap after v1
 
+- Per-user installer with in-place upgrade (v1.1).
+- Signed auto-update through `tauri-plugin-updater` (v1.2).
 - Elevated mode: Windows Update cache, `C:\Windows\Temp`, Windows.old,
   WinSxS/DISM component cleanup, Delivery Optimization.
 - Disk usage treemap ("where did the space go").

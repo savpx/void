@@ -4,7 +4,7 @@
   "version": "0.1.0",
   "description": "A minimal, user-level Windows disk cleanup tool",
   "type": "module",
-  "license": "MIT",
+  "license": "GPL-3.0-only",
   "scripts": {
     "dev": "vite",
     "build": "vite build",

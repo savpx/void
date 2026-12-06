@@ -3,7 +3,7 @@ name = "void"
 version = "0.1.0"
 description = "A minimal, user-level Windows disk cleanup tool"
 authors = ["savpx"]
-license = "MIT"
+license = "GPL-3.0-only"
 edition = "2024"
 
 [lib]
