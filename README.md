@@ -2,8 +2,10 @@
 
 Void is a minimal, user-space disk cleanup tool for Windows. It is meant to
 scan a fixed whitelist of user-level locations, show how much space can be
-reclaimed and why each category is safe, and move only what the user confirms
-to the Recycle Bin.
+reclaimed and why each category is safe, and delete only after the user
+confirms. Normally files are moved to the Recycle Bin; when the bin cannot hold
+a file, the shell may delete it permanently and Void reports that outcome
+instead of calling it a move.
 
 ## Status
 
@@ -12,17 +14,34 @@ shell, the idle screen, a read-only scanner core and the `scan`, `cancel_scan`
 and `categories` Tauri commands. The idle screen loads the category list and
 starts a scan on click or Enter; the results screen shows the real per-category
 sizes, file counts, skipped counts and scan errors, and a running scan can be
-cancelled. There is still no cleaner, so nothing is deleted by this code.
+cancelled.
+
+The Rust side also has a cleaner (`clean`) whose real runs require explicit
+confirmation. It validates the ten category roots, pre-scans the selected ones,
+and normally moves files to the Recycle Bin in bounded batches with a per-run
+log. Only files are moved: directories that become empty are left in place. A
+dry run does not require confirmation and never creates a log, writes to disk,
+or calls the recycler. The `recycle_bin` category empties the bin permanently
+and cannot be combined with any other category in one request, because emptying
+after a recycle would destroy the files just moved there. It is not wired to
+the frontend yet, so the current UI never invokes it.
+
+Deletions are recoverable in the normal case, but a move is not guaranteed to
+stay recoverable: if the Recycle Bin is disabled, full or on a volume that does
+not support it, the Windows shell may delete a file permanently. Void reports
+that file as permanently deleted, never as moved.
 
 The product scope and safety rules are defined in [SPEC.md](SPEC.md).
 
 ## Safety principles
 
-These are design rules, not features that exist today:
+These design rules are enforced by the scanner and cleaner:
 
 - Whitelist only. Void only looks at a fixed list of user-level locations.
 - Nothing is deleted without an explicit user action.
-- Deletions go to the Recycle Bin and stay recoverable.
+- Deletions normally go to the Recycle Bin and stay recoverable. If the bin
+  cannot hold a file, the shell may delete it permanently; Void reports it as
+  permanently deleted, not as a move.
 - No administrator rights and no UAC prompt.
 - No telemetry, no network access at runtime, no background service.
 

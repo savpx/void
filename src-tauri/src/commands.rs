@@ -1,12 +1,17 @@
-//! Tauri commands for the read-only scan.
+//! Tauri commands for the read-only scan and the confirmed cleaner.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 
+use crate::cleaner::log::{CleanLog, KEEP_LOGS, LogSink, stale_logs};
+use crate::cleaner::plan::{CleanProgress, CleanRequest, CleanResult, run_clean, validate_request};
+use crate::cleaner::recycle::{Recycler, WindowsRecycler};
+use crate::cleaner::validate::{RealPathGuard, RealRootGate};
 use crate::scanner::{
     CATEGORIES, CategoryDef, KnownFolders, PROGRESS_INTERVAL, RealFs, Risk, ScanResult, scan_all,
 };
@@ -42,43 +47,71 @@ pub fn categories() -> Vec<CategoryInfo> {
     CATEGORIES.iter().map(CategoryInfo::from).collect()
 }
 
-/// Shared state for the currently running scan.
+const IDLE: u8 = 0;
+const SCAN_RUNNING: u8 = 1;
+const CLEAN_RUNNING: u8 = 2;
+
+/// Shared state for the single long-running operation slot. Scans and cleans
+/// are mutually exclusive; `cancel` only affects scans.
 #[derive(Debug, Default)]
 pub struct ScanState {
     pub cancel: Arc<AtomicBool>,
     pub running: Arc<AtomicBool>,
+    mode: Arc<AtomicU8>,
 }
 
-/// Clears the running flag on success, error or unwind.
+/// Clears the busy flag on success, error or unwind.
 struct RunningGuard {
     running: Arc<AtomicBool>,
+    mode: Arc<AtomicU8>,
 }
 
 impl Drop for RunningGuard {
     fn drop(&mut self) {
+        // Clear the mode first: a new claim only becomes possible once
+        // `running` is false, so it cannot be overwritten here.
+        self.mode.store(IDLE, Ordering::SeqCst);
         self.running.store(false, Ordering::SeqCst);
     }
 }
 
-/// Claim the single scan slot. Returns `None` while another scan is running.
-fn try_start_scan(running: &Arc<AtomicBool>) -> Option<RunningGuard> {
-    if running.swap(true, Ordering::SeqCst) {
-        None
-    } else {
-        Some(RunningGuard {
-            running: Arc::clone(running),
-        })
+/// Claim the single operation slot with a compare-and-swap.
+fn try_start(running: &Arc<AtomicBool>, mode: &Arc<AtomicU8>, kind: u8) -> Option<RunningGuard> {
+    if running
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return None;
+    }
+
+    mode.store(kind, Ordering::SeqCst);
+    Some(RunningGuard {
+        running: Arc::clone(running),
+        mode: Arc::clone(mode),
+    })
+}
+
+fn busy_error(mode: &AtomicU8) -> String {
+    match mode.load(Ordering::SeqCst) {
+        SCAN_RUNNING => "a scan is already running".to_string(),
+        CLEAN_RUNNING => "a clean is already running".to_string(),
+        _ => "another operation is already running".to_string(),
     }
 }
 
 /// Start a scan transaction: claim the slot first, then reset the cancel
 /// flag. A rejected second scan must not disturb the active scan's flag.
 fn begin_scan(state: &ScanState) -> Result<RunningGuard, String> {
-    let Some(guard) = try_start_scan(&state.running) else {
-        return Err("a scan is already running".to_string());
+    let Some(guard) = try_start(&state.running, &state.mode, SCAN_RUNNING) else {
+        return Err(busy_error(&state.mode));
     };
     state.cancel.store(false, Ordering::SeqCst);
     Ok(guard)
+}
+
+/// Claim the slot for a clean. A scan or another clean rejects the request.
+fn begin_clean(state: &ScanState) -> Result<RunningGuard, String> {
+    try_start(&state.running, &state.mode, CLEAN_RUNNING).ok_or_else(|| busy_error(&state.mode))
 }
 
 /// Run a full scan on the blocking pool and stream throttled progress events.
@@ -118,6 +151,122 @@ pub async fn scan(app: AppHandle, state: State<'_, ScanState>) -> Result<ScanRes
 #[tauri::command]
 pub fn cancel_scan(state: State<'_, ScanState>) {
     state.cancel.store(true, Ordering::SeqCst);
+}
+
+/// Clean the selected categories on the blocking pool. A real run refuses
+/// unless the request carries `confirmed: true`; a dry run may omit it and
+/// never modifies the disk or the Recycle Bin.
+#[tauri::command]
+pub async fn clean(
+    app: AppHandle,
+    request: CleanRequest,
+    state: State<'_, ScanState>,
+) -> Result<CleanResult, String> {
+    // Reject an unconfirmed or unknown request before claiming the slot or
+    // creating a log file.
+    validate_request(&request)?;
+    let guard = begin_clean(&state)?;
+
+    tauri::async_runtime::spawn_blocking(move || {
+        // Hold the operation slot until the blocking clean finishes, so a
+        // webview reload cannot let a second operation start.
+        let _guard = guard;
+        run_clean_blocking(&app, &request)
+    })
+    .await
+    .map_err(|error| format!("clean task failed: {error}"))?
+}
+
+fn run_clean_blocking(app: &AppHandle, request: &CleanRequest) -> Result<CleanResult, String> {
+    let fs = RealFs;
+    let known = KnownFolders::resolve();
+    let excluded = excluded_paths(&known);
+    let gate = RealRootGate::new(&known, &excluded);
+    let path_guard = RealPathGuard;
+    let recycler = WindowsRecycler;
+
+    let log_directory = if request.dry_run {
+        None
+    } else {
+        Some(
+            known
+                .local_app_data
+                .as_ref()
+                .ok_or_else(|| "cannot resolve %LOCALAPPDATA% for the clean log".to_string())?
+                .join("Void")
+                .join("logs"),
+        )
+    };
+
+    let mut log = match &log_directory {
+        Some(directory) => {
+            let log = CleanLog::create(directory, SystemTime::now()).map_err(|error| {
+                format!(
+                    "could not create a clean log in {}: {error}",
+                    directory.display()
+                )
+            })?;
+
+            // Retention is best effort and recycles old logs, so the cleaner
+            // never permanently deletes even its own files.
+            match stale_logs(directory, KEEP_LOGS) {
+                Ok(stale) if !stale.is_empty() => {
+                    let _ = recycler.recycle_batch(&stale);
+                }
+                _ => {}
+            }
+
+            Some(log)
+        }
+        None => None,
+    };
+    let log_path = log.as_ref().map(|log| log.path().to_path_buf());
+
+    let last_emit = Mutex::new(None::<Instant>);
+    let outcome = run_clean(
+        request,
+        &fs,
+        &known,
+        &gate,
+        &path_guard,
+        &recycler,
+        &excluded,
+        log.as_mut().map(|log| log as &mut dyn LogSink),
+        log_path.as_deref(),
+        &|progress: CleanProgress| {
+            let mut last_emit = last_emit.lock().expect("progress throttle poisoned");
+            let should_emit =
+                last_emit.is_none_or(|previous: Instant| previous.elapsed() >= PROGRESS_INTERVAL);
+            if should_emit {
+                *last_emit = Some(Instant::now());
+                let _ = app.emit("clean://progress", &progress);
+            }
+        },
+    );
+
+    if let Some(log) = log.as_mut() {
+        let _ = log.flush();
+    }
+
+    outcome
+}
+
+/// The app's own executable directory and its whole `%LOCALAPPDATA%\Void`
+/// directory (logs, settings and anything added later) are never cleaned.
+fn excluded_paths(known: &KnownFolders) -> Vec<PathBuf> {
+    let mut excluded = Vec::new();
+
+    if let Ok(executable) = std::env::current_exe()
+        && let Some(directory) = executable.parent()
+    {
+        excluded.push(directory.to_path_buf());
+    }
+
+    if let Some(base) = &known.local_app_data {
+        excluded.push(base.join("Void"));
+    }
+
+    excluded
 }
 
 #[cfg(test)]
@@ -172,6 +321,61 @@ mod tests {
         worker.join().expect("worker joined");
         assert!(!state.running.load(Ordering::SeqCst));
         assert!(begin_scan(&state).is_ok());
+    }
+
+    #[test]
+    fn scan_and_clean_share_one_operation_slot() {
+        let state = ScanState::default();
+
+        let scan = begin_scan(&state).expect("first scan should start");
+        state.cancel.store(true, Ordering::SeqCst);
+        assert!(
+            begin_clean(&state).is_err(),
+            "a clean must be rejected while a scan runs"
+        );
+        assert!(
+            state.cancel.load(Ordering::SeqCst),
+            "a rejected clean must not reset the active cancel flag"
+        );
+        drop(scan);
+
+        let clean = begin_clean(&state).expect("clean should start after the scan");
+        assert!(
+            begin_scan(&state).is_err(),
+            "a scan must be rejected while a clean runs"
+        );
+        assert!(
+            begin_clean(&state).is_err(),
+            "a second clean must be rejected"
+        );
+        drop(clean);
+
+        assert!(begin_scan(&state).is_ok(), "the slot should be free again");
+    }
+
+    #[test]
+    fn the_whole_void_app_directory_is_excluded() {
+        use crate::cleaner::validate::is_excluded;
+        use std::path::Path;
+
+        let known = KnownFolders {
+            local_app_data: Some(PathBuf::from(r"C:\Users\tester\AppData\Local")),
+            ..KnownFolders::default()
+        };
+        let excluded = excluded_paths(&known);
+
+        assert!(
+            excluded.contains(&PathBuf::from(r"C:\Users\tester\AppData\Local\Void")),
+            "the whole Void directory must be excluded"
+        );
+        assert!(is_excluded(
+            Path::new(r"C:\Users\tester\AppData\Local\Void\settings.json"),
+            &excluded
+        ));
+        assert!(is_excluded(
+            Path::new(r"C:\Users\tester\AppData\Local\Void\logs\clean.log"),
+            &excluded
+        ));
     }
 
     #[test]

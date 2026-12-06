@@ -1,3 +1,4 @@
+pub mod cleaner;
 pub mod commands;
 pub mod scanner;
 
@@ -8,7 +9,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::scan,
             commands::cancel_scan,
-            commands::categories
+            commands::categories,
+            commands::clean
         ])
         .run(tauri::generate_context!())
         .expect("error while running Void");

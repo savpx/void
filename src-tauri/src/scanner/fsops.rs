@@ -135,7 +135,7 @@ impl FileOps for RealFs {
     }
 }
 
-fn file_meta(metadata: &fs::Metadata) -> FileMeta {
+pub(crate) fn file_meta(metadata: &fs::Metadata) -> FileMeta {
     let kind = if metadata.is_dir() {
         EntryKind::Directory
     } else if metadata.is_file() {

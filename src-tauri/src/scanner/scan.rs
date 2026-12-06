@@ -111,11 +111,17 @@ impl Denylist {
             push_key(&mut denied, path);
         }
 
-        // The profile and roaming AppData roots themselves are off limits,
-        // but their subdirectories are where the allowed caches live.
-        for path in [&known.profile, &known.roaming_app_data]
-            .into_iter()
-            .flatten()
+        // The profile, Roaming AppData, Local AppData and ProgramData roots
+        // themselves are off limits, but their subdirectories are where the
+        // allowed caches live.
+        for path in [
+            &known.profile,
+            &known.roaming_app_data,
+            &known.local_app_data,
+            &known.program_data,
+        ]
+        .into_iter()
+        .flatten()
         {
             push_key(&mut exact, path);
         }
@@ -640,9 +646,9 @@ fn shortened(message: String) -> String {
     shortened
 }
 
-struct NormalizedPath {
-    key: String,
-    is_root: bool,
+pub(crate) struct NormalizedPath {
+    pub(crate) key: String,
+    pub(crate) is_root: bool,
 }
 
 /// Lexically normalise a path without touching the filesystem.
@@ -650,7 +656,7 @@ struct NormalizedPath {
 /// Resolves `.` and `..`, treats drive-relative paths such as `C:foo` as
 /// rooted at `C:\`, unwraps `\\?\` verbatim prefixes, and marks drive and UNC
 /// share roots so the denylist can reject them.
-fn normalize_path(path: &Path) -> NormalizedPath {
+pub(crate) fn normalize_path(path: &Path) -> NormalizedPath {
     let mut prefix: Option<String> = None;
     let mut parts: Vec<String> = Vec::new();
     let mut rooted = false;
@@ -692,6 +698,11 @@ fn normalize_path(path: &Path) -> NormalizedPath {
         key: key.to_ascii_lowercase(),
         is_root: rooted && parts.is_empty(),
     }
+}
+
+/// Case-insensitive lexically normalised key for path containment checks.
+pub(crate) fn path_key(path: &Path) -> String {
+    normalize_path(path).key
 }
 
 fn push_key(denied: &mut Vec<String>, path: &Path) {
@@ -940,6 +951,7 @@ mod tests {
             profile: Some(PathBuf::from(r"C:\Users\tester")),
             temp: Some(PathBuf::from(r"C:\Users\tester\AppData\Local\Temp")),
             windows: Some(PathBuf::from(r"C:\Windows")),
+            program_data: Some(PathBuf::from(r"C:\ProgramData")),
             program_files: Some(PathBuf::from(r"C:\Program Files")),
             program_files_x86: Some(PathBuf::from(r"C:\Program Files (x86)")),
             ..KnownFolders::default()
@@ -1161,6 +1173,8 @@ mod tests {
             r"C:\Program Files (x86)\Some App",
             r"C:\Users\tester",
             r"C:\Users\tester\AppData\Roaming",
+            r"C:\Users\tester\AppData\Local",
+            r"C:\ProgramData",
             r"C:\Users\tester\Desktop",
             r"C:\Users\tester\Desktop\notes.txt",
             r"C:\Users\tester\Documents",
@@ -1184,6 +1198,8 @@ mod tests {
             r"C:\Users\tester\AppData\Roaming\discord\Cache",
             r"C:\Users\tester\AppData\Roaming\discord\Cache\data_0",
             r"C:\Users\tester\AppData\Local\Temp",
+            r"C:\Users\tester\AppData\Local\pip\Cache",
+            r"C:\ProgramData\Void",
             r"C:\Users\tester\.cargo\registry\cache",
         ];
 
@@ -1206,6 +1222,10 @@ mod tests {
             (r"C:\Windows\.\System32", true),
             (r"C:\Users\tester\", true),
             (r"C:\Users\tester\AppData\Roaming\", true),
+            (r"C:\Users\tester\AppData\Local", true),
+            (r"C:\Users\tester\AppData\Local\Temp", false),
+            (r"C:\ProgramData", true),
+            (r"C:\ProgramData\Void", false),
             (r"C:\Windows.old", false),
             (r"C:\Windows10", false),
             (r"\\?\UNC\server\share\Windows", false),

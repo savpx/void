@@ -25,6 +25,9 @@ windows = { version = "0.62.2", features = [
   "Win32_System_Com",
   "Win32_UI_Shell",
 ] }
+# `#[implement]` expands to `::windows_core` paths. This is the same crate
+# and version already pulled in by `windows`; the direct edge adds no package.
+windows-core = "0.62.2"
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
 [profile.release]

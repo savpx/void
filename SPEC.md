@@ -9,14 +9,15 @@
 Void is a minimal, dark-themed Windows disk cleanup tool. It scans a fixed
 whitelist of user-space locations, shows how much space can be reclaimed and
 why each category is safe, and deletes only after the user explicitly confirms.
-Everything it deletes goes to the Recycle Bin.
+Files are normally moved to the Recycle Bin; when the bin cannot hold a file,
+the shell may delete it permanently and Void reports that outcome as such.
 
 Void is deliberately small in scope. It does not clean the registry, does not
 "boost RAM", does not run in the background, and collects no telemetry.
 
 ## 2. Goals
 
-- Reclaim disk space with zero risk to user data.
+- Reclaim disk space while keeping user-data risk as low as practical.
 - Show exactly what will be deleted and why it is safe.
 - Be honest: no scareware, no invented features, no fake "optimization".
 - Stay small: portable single executable, fast startup, no background service.
@@ -48,7 +49,7 @@ Void is deliberately small in scope. It does not clean the registry, does not
 | UI stack | Tauri 2 + Svelte 5 + TypeScript |
 | Core | Rust |
 | Privileges | User-level only, never elevated in v1 |
-| Deletion | Recycle Bin, never permanent delete |
+| Deletion | Recycle Bin by default; the recycle_bin category is explicitly permanent |
 | Flow | Scan -> review -> confirm -> clean |
 | License | GPL-3.0-only, with the project name and logo kept as a trademark |
 | Telemetry | None |
@@ -61,7 +62,9 @@ Void is deliberately small in scope. It does not clean the registry, does not
 
 1. Whitelist only. No heuristics such as "older than 30 days" or "unused".
 2. Nothing is deleted without an explicit user action.
-3. Deletions are recoverable by default (Recycle Bin).
+3. Deletions are recoverable by default (Recycle Bin). If the bin cannot hold
+   a file, the shell may delete it permanently; the result reports it as
+   permanently deleted.
 4. No elevation in v1. The app must not be able to damage the OS.
 5. No telemetry and no network calls.
 6. Every category carries a plain-language explanation.
@@ -73,10 +76,13 @@ Void is deliberately small in scope. It does not clean the registry, does not
 3. The result shows the total reclaimable size and a list of categories with
    size, file count, risk badge and description.
 4. The user deselects what they want to keep and presses **Free N GB**.
-5. A confirmation dialog lists the selected categories and states that items
-   go to the Recycle Bin.
-6. Cleaning runs with progress. The summary shows freed bytes, skipped files
-   and failures with reasons.
+5. A confirmation dialog lists the selected categories and states that files
+   normally go to the Recycle Bin, that a file the bin cannot hold may be
+   deleted permanently and will be reported as permanently deleted, and that
+   the Recycle Bin itself will be permanently emptied when that category is
+   selected alone.
+6. Cleaning runs with progress. The summary shows freed bytes, moved,
+   permanently deleted, skipped and failed counts with reasons.
 7. A log file is written for the run and its path is shown in the summary.
 
 ## 8. Functional requirements
@@ -101,26 +107,48 @@ Void is deliberately small in scope. It does not clean the registry, does not
 
 ### FR-3 Clean
 
-- Delete only the selected categories.
-- Move files and folders to the Recycle Bin using `IFileOperation` with
-  `FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE | FOF_NOCONFIRMATION | FOF_SILENT |
+- Clean only the selected categories, in registry order. Duplicate category ids
+  are deduplicated.
+- `recycle_bin` cannot be combined with any other category in one request.
+  Emptying the bin after moving files there would permanently destroy the
+  files just recycled, so the request is rejected in either order.
+- Move files to the Recycle Bin using `IFileOperation` with `FOF_ALLOWUNDO |
+  FOFX_RECYCLEONDELETE | FOF_WANTNUKEWARNING | FOF_NOCONFIRMATION | FOF_SILENT |
   FOF_NOERRORUI`.
+- Only files are moved. Directories that become empty are left in place.
 - Skip locked or in-use files and report them; do not retry in a loop.
 - If moving to the Recycle Bin fails, do not fall back to permanent delete.
   Report the failure.
+- If a volume or the Recycle Bin cannot hold a file and the shell deletes it
+  permanently, a progress sink observes `PostDeleteItem` and the file is
+  reported as permanently deleted, never as moved.
+- Emptying the Recycle Bin category is inherently permanent and is marked as
+  such in the result and the log.
+- Before every shell batch, each path is re-checked: reparse points are
+  dropped, the path is canonicalized, and it must stay under its validated
+  root. Batches never span directories or roots.
 - A failure in one category must not abort the others.
-- Report freed bytes, moved count, skipped count and failures with reasons.
+- Report freed bytes, moved count, permanently deleted count, skipped count and
+  failures with reasons.
 
 ### FR-4 Dry run
 
 - A toggle computes what would be done without touching the disk.
+- A dry run does not require `confirmed: true`, creates no log, does not call
+  the recycler, and does not empty the Recycle Bin.
 
 ### FR-5 Logging
 
 - One log file per run in `%LOCALAPPDATA%\Void\logs\`.
-- Format: one line per action with timestamp, category, path, result and error
-  code. Paths are the only personal data and never leave the machine.
-- Keep the last 10 runs, delete older logs.
+- Format: one line per attempted path with timestamp, category, path, result
+  (`OK`, `PERM`, `FAIL`) and error. The permanent Recycle Bin action gets its
+  own `NOTE` line.
+- The file is flushed after every batch.
+- A log is capped at 50 MB or 1,000,000 lines, with a clear truncation note.
+- The log directory is rejected if it is a reparse point.
+- Keep the last 10 runs; older logs are moved to the Recycle Bin. The shell may
+  delete an old log permanently if the bin cannot hold it; the app never calls a
+  permanent-delete API for logs itself.
 - The log path is shown in the result summary so users can attach it to a bug
   report.
 
@@ -132,8 +160,12 @@ Void is deliberately small in scope. It does not clean the registry, does not
 
 ## 9. Cleaning categories for v1
 
-All paths are user-level. `%LOCALAPPDATA%` and `%APPDATA%` are resolved through
-`SHGetKnownFolderPath`, not from environment variables.
+Most paths are user-level and resolved through `SHGetKnownFolderPath`, not from
+environment variables. The temp directory is the exception: `GetTempPathW`
+reads `TMP`/`TEMP`, so it is sanity-checked and falls back to
+`%LOCALAPPDATA%\Temp` when it resolves to a drive/share root, a UNC path,
+`%WINDIR%` (or below it), `%LOCALAPPDATA%`, `%APPDATA%`, `%USERPROFILE%`,
+`%ProgramData%` (or below it), or `%USERPROFILE%\..` (`C:\Users`).
 
 | id | Path | Description | Risk | Default |
 |---|---|---|---|---|
@@ -145,36 +177,53 @@ All paths are user-level. `%LOCALAPPDATA%` and `%APPDATA%` are resolved through
 | `firefox_cache` | `%LOCALAPPDATA%\Mozilla\Firefox\Profiles\*\cache2` | Firefox web cache | safe | on |
 | `app_caches` | Discord, Teams, Slack cache directories | Chat app caches | caution | off |
 | `package_caches` | npm, pip, NuGet v3 http cache, Cargo registry cache | Developer package caches | caution | off |
-| `recycle_bin` | `SHEmptyRecycleBin` | Empties the Recycle Bin | caution | off |
+| `recycle_bin` | `SHEmptyRecycleBin` | Empties the Recycle Bin permanently; can only be selected alone | caution | off |
 | `thumbnails` | `%LOCALAPPDATA%\Microsoft\Windows\Explorer\thumbcache_*.db` | Thumbnail cache, often locked by Explorer | caution | off |
 
 `recycle_bin` and `thumbnails` are never selected by default. `app_caches` and
 `package_caches` are only shown when a matching directory exists.
+`recycle_bin` must be the only category in a clean request.
 
 ## 10. Safety rules (hard requirements)
 
-1. Every path is canonicalized and verified to be inside its expected root
-   immediately before deletion. No exception.
-2. Reparse points are never traversed and never deleted in v1. Skip and report.
+1. Every root is canonicalized and verified to be inside its expected known
+   folder before the pre-scan and again immediately before the walk. Every path
+   in a shell batch is re-checked with `symlink_metadata`, dropped if it became
+   a reparse point, canonicalized, and required to stay under its validated
+   root. No exception.
+2. Reparse points are never traversed and never deleted in v1. Roots that are
+   reparse points are rejected. Skip and report points inside the walk.
 3. A denylist is checked before every deletion. Never delete anything under:
    drive roots, `%WINDIR%`, `%PROGRAMFILES%`, `%PROGRAMFILES(X86)%`,
    `%USERPROFILE%` itself, `Desktop`, `Documents`, `Downloads` (unless an
    explicit large-file feature is added later), `Pictures`, `Videos`, `Music`,
-   `OneDrive` root, `%APPDATA%` root.
-4. The app never deletes its own installation directory or its log directory.
-5. If the process happens to be elevated, Void still never touches system-level
+   `OneDrive` root, `%APPDATA%` root, `%LOCALAPPDATA%` root, `%ProgramData%`
+   root. The profile, Roaming AppData, Local AppData and ProgramData roots are
+   exact entries; their subdirectories remain available to the cache
+   categories.
+4. `%TEMP%` is sanity-checked because `GetTempPathW` reads `TMP`/`TEMP`. A
+   drive/share root, a UNC path, `%WINDIR%` or a path below it, one of the
+   exact roots above, or `C:\Users` is rejected and replaced by
+   `%LOCALAPPDATA%\Temp`.
+5. The app never deletes its own installation directory or anything under its
+   `%LOCALAPPDATA%\Void` directory (logs, settings and future files).
+6. If the process happens to be elevated, Void still never touches system-level
    paths in v1.
-6. Unknown or unreadable paths are reported, never guessed at.
-7. Long paths use the `\\?\` prefix for Win32 calls.
+7. Unknown or unreadable paths are reported, never guessed at.
+8. Long paths use the `\\?\` prefix for Win32 calls where required.
+9. The batch re-check narrows, but cannot atomically bind, the residual
+   same-user TOCTOU window: a path can be swapped after canonicalization and
+   before the shell resolves it. The check is a mitigation, not a lock.
 
 ## 11. Architecture
 
 - Tauri 2 application, single window.
 - `src-tauri/`:
-  - `core`: category registry, scanner, cleaner, `FileOps` trait.
-  - `win`: Win32 specifics: known folders, reparse point detection,
-    `IFileOperation` recycle-bin move, `SHEmptyRecycleBin`.
-  - `commands`: Tauri commands `scan`, `clean`, `cancel`, `categories`.
+  - `scanner`: category registry, known folders, reparse detection, the
+    read-only scan and the `FileOps` boundary.
+  - `cleaner`: root validation, pre-scan, batch re-check, `IFileOperation`
+    recycling with a progress sink, `SHEmptyRecycleBin`, and clean logs.
+  - `commands`: Tauri commands `scan`, `clean`, `cancel_scan`, `categories`.
 - Frontend: Svelte 5 + TypeScript + Vite, no heavy UI library. Dark theme via
   CSS variables.
 - Progress is streamed to the UI through Tauri events.
@@ -204,20 +253,51 @@ struct ScanResult {
     items: Vec<ScanItem>,
     total_bytes: u64,
     duration_ms: u64,
-    scanned_at: String,
+    scanned_at_ms: u64,
+    cancelled: bool,
 }
 
 struct CleanRequest {
     category_ids: Vec<String>,
     dry_run: bool,
+    confirmed: bool,       // required only for a real run
+}
+
+struct CleanCategoryResult {
+    category_id: String,
+    bytes: u64,            // pre-scan total
+    files: u64,            // pre-scan total
+    moved: u64,            // recycled files only
+    failed: u64,
+    permanent_deleted: u64,
+    skipped: u64,
+    bytes_moved: u64,
+    permanent: bool,       // true only for recycle_bin
+    errors: Vec<String>,
 }
 
 struct CleanResult {
-    freed_bytes: u64,
+    dry_run: bool,
     moved: u64,
+    failed: u64,
+    permanent_deleted: u64,
     skipped: u64,
-    failed: Vec<CleanFailure>,
+    bytes_moved: u64,
     log_path: String,
+    categories: Vec<CleanCategoryResult>,
+    aborted: bool,         // the shell reported GetAnyOperationsAborted
+}
+```
+
+`CleanProgress` is emitted as `clean://progress`:
+
+```rust
+struct CleanProgress {
+    category_id: String,
+    done_files: u64,
+    done_bytes: u64,
+    total_files: u64,
+    total_bytes: u64,
 }
 ```
 
