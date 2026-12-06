@@ -1,0 +1,82 @@
+# Void
+
+Void is a minimal, user-space disk cleanup tool for Windows. It is meant to
+scan a fixed whitelist of user-level locations, show how much space can be
+reclaimed and why each category is safe, and move only what the user confirms
+to the Recycle Bin.
+
+## Status
+
+Early scaffolding. The repository currently contains the Tauri 2 + Svelte 5 +
+TypeScript shell, a placeholder window and project documentation. There is no
+scanner, no cleaner and no Tauri command yet. Nothing is deleted by this code.
+
+The product scope and safety rules are defined in [SPEC.md](SPEC.md).
+
+## Safety principles
+
+These are design rules, not features that exist today:
+
+- Whitelist only. Void only looks at a fixed list of user-level locations.
+- Nothing is deleted without an explicit user action.
+- Deletions go to the Recycle Bin and stay recoverable.
+- No administrator rights and no UAC prompt.
+- No telemetry, no network access at runtime, no background service.
+
+The finished app must never touch system directories such as `C:\Windows`,
+`Program Files`, drive roots or personal folders.
+
+## Requirements
+
+- Windows 10 1809 or newer, or Windows 11, x64.
+- [Node.js](https://nodejs.org/) 20.19+ or 22.12+.
+- [Rust](https://www.rust-lang.org/tools/install) stable with the MSVC toolchain.
+- Visual Studio Build Tools with the "Desktop development with C++" workload
+  (the MSVC linker and the Windows SDK).
+- WebView2 Evergreen runtime (preinstalled on supported Windows versions).
+
+## Build and run
+
+```powershell
+npm install
+npm run tauri dev
+```
+
+Build the desktop application:
+
+```powershell
+npm run tauri build
+```
+
+`npm run build` builds only the frontend bundle into `dist/`.
+
+## Checks
+
+```powershell
+npm run check
+npm run build
+cargo fmt --check        # run inside src-tauri
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+The same checks run on `windows-latest` in GitHub Actions.
+
+## Project layout
+
+```
+src/                  Svelte frontend
+src-tauri/            Tauri application and Rust crate
+src-tauri/src/        Rust entry point (no commands yet)
+.github/workflows/    CI
+SPEC.md               Approved product specification
+```
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). Please report security issues
+privately as described in [SECURITY.md](SECURITY.md).
+
+## License
+
+MIT. See [LICENSE](LICENSE).

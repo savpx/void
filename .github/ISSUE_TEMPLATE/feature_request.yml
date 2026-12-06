@@ -1,0 +1,55 @@
+name: Feature request
+description: Suggest a change or a new capability for Void.
+title: "feat: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Void is deliberately small in scope. Please read `SPEC.md` in the
+        repository first: it lists what v1 does and what it explicitly does
+        not do.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem does this solve?
+      description: Describe the situation you run into, not only the solution.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: constraints
+    attributes:
+      label: Scope check
+      description: Void only works at user level. Requests that need any of the following are out of scope for v1.
+      options:
+        - label: This does not require administrator rights or a UAC prompt.
+          required: true
+        - label: This does not touch system directories, the registry or Windows Update data.
+          required: true
+        - label: This does not require network access or telemetry.
+          required: true
+        - label: This keeps deletion recoverable through the Recycle Bin.
+          required: true
+
+  - type: textarea
+    id: extra
+    attributes:
+      label: Additional context
+    validations:
+      required: false
