@@ -1,0 +1,98 @@
+name: Release
+
+"on":
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    name: Build portable release
+    runs-on: windows-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build portable executable
+        run: npm run tauri build -- --no-bundle
+
+      - name: Build portable archive
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $zipName = "void-${{ github.ref_name }}-windows-x64.zip"
+          $staging = Join-Path $env:RUNNER_TEMP "void-release"
+          if (Test-Path $staging) { Remove-Item $staging -Recurse -Force }
+          New-Item -ItemType Directory -Path $staging -Force | Out-Null
+          Copy-Item "src-tauri/target/release/void.exe" (Join-Path $staging "void.exe")
+          Copy-Item "release/README.txt" (Join-Path $staging "README.txt")
+
+          $exeHash = (Get-FileHash (Join-Path $staging "void.exe") -Algorithm SHA256).Hash.ToLowerInvariant()
+          $readmePath = Join-Path $staging "README.txt"
+          $readme = Get-Content $readmePath -Raw -Encoding utf8
+          if (-not $readme.Contains("@VOID_SHA256@")) {
+            throw "README.txt is missing the @VOID_SHA256@ placeholder."
+          }
+          $readme = $readme.Replace("@VOID_SHA256@", $exeHash)
+          [System.IO.File]::WriteAllText($readmePath, $readme, [System.Text.UTF8Encoding]::new($false))
+
+          Compress-Archive -Path (Join-Path $staging "*") -DestinationPath $zipName -CompressionLevel Optimal
+          $zipHash = (Get-FileHash $zipName -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -Path "SHA256SUMS" -Value "$zipHash  $zipName" -Encoding ascii
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: void-${{ github.ref_name }}-windows-x64.zip
+
+      - name: Create GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Void ${{ github.ref_name }}
+          draft: false
+          body: |
+            Portable Windows x64 build of Void.
+
+            Download `void-${{ github.ref_name }}-windows-x64.zip`, extract it,
+            and run `void.exe`. No installer or administrator rights are needed.
+
+            Windows SmartScreen may warn because this build is not code-signed.
+            If you trust the download, click **More info → Run anyway**.
+
+            Verify the download against `SHA256SUMS`:
+
+            ```powershell
+            Get-FileHash .\void-${{ github.ref_name }}-windows-x64.zip -Algorithm SHA256
+            ```
+
+            Source: https://github.com/savpx/void
+            License: GPL-3.0-only.
+          files: |
+            void-${{ github.ref_name }}-windows-x64.zip
+            SHA256SUMS
