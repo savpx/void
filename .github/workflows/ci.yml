@@ -37,6 +37,10 @@ jobs:
         with:
           workspaces: src-tauri
 
+      - name: Verify Cargo.lock is up to date
+        run: cargo metadata --locked --format-version 1 | Out-Null
+        working-directory: src-tauri
+
       - name: Install frontend dependencies
         run: npm ci
 
