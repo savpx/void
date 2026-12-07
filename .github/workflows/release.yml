@@ -122,7 +122,7 @@ jobs:
             ```
 
             Code signing policy: https://github.com/savpx/void#code-signing-policy
-            Code signing is pending approval by SignPath Foundation; until then the builds are unsigned and Windows may show a SmartScreen warning.
+            Code signing is planned through SignPath Foundation once the project has broader adoption; the Foundation asked us to reapply later. Builds are unsigned for now, so Windows may show a SmartScreen warning.
 
             Source: https://github.com/savpx/void
             License: GPL-3.0-only.

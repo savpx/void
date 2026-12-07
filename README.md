@@ -11,7 +11,7 @@
 
 <p align="center">
   <a href="https://github.com/savpx/void/releases/latest">
-    <img src="https://img.shields.io/badge/Download-void--1.0.1--windows--x64-ff5c8a?style=flat-square" alt="Download Void 1.0.1 for Windows x64">
+    <img src="https://img.shields.io/badge/Download-void--1.0.2--windows--x64-ff5c8a?style=flat-square" alt="Download Void 1.0.2 for Windows x64">
   </a>
 </p>
 
@@ -42,11 +42,15 @@
 
 ## Install
 
-1. Download `void-1.0.1-windows-x64.zip` from the [latest release](https://github.com/savpx/void/releases/latest).
+1. Download `void-1.0.2-windows-x64.zip` from the [latest release](https://github.com/savpx/void/releases/latest).
 2. Extract the zip anywhere you can write to.
 3. Run `Void.exe`.
 
 > **Windows SmartScreen:** the build is unsigned, so Windows may show "Windows protected your PC". Click **More info** -> **Run anyway**. The source is public and each release ships SHA-256 checksums.
+
+![Windows SmartScreen: click More info, then Run anyway](docs/screenshots/smartscreen-howto.png)
+
+Windows shows this in the system language; pick More info, then Run anyway.
 
 v1.0 is a portable build: no installer, no auto-update, no elevated or system-wide cleaning, and English UI only.
 
@@ -71,7 +75,7 @@ Windows 10 1809 or newer and Windows 11, x64, with the WebView2 Evergreen runtim
 
 **Why does Windows warn about the download?**
 
-The build is unsigned, so SmartScreen may warn the first time. Use **More info** -> **Run anyway** only if you trust the download. The source is public and releases include SHA-256 checksums.
+The build is unsigned, so SmartScreen may warn the first time. To confirm the download, compare its SHA-256 with the checksum in the release; the source is public.
 
 **Does it phone home?**
 
@@ -79,7 +83,7 @@ No. Void has no telemetry and makes no network calls at runtime.
 
 **Where are the logs?**
 
-A real clean writes one log per run to `%LOCALAPPDATA%\Void\logs`; the newest ten are kept. Dry runs create no log.
+A real clean writes one log per run to `%LOCALAPPDATA%\Void\logs`; the newest ten are kept. Dry runs create no log. A Recycle Bin probe slower than 5 s appends a NOTE to `scan.log` in the same directory.
 
 ## Build from source
 
@@ -100,7 +104,7 @@ Signed binaries are produced only by the release workflow from the tagged source
 
 This program does not transfer any information to other networked systems unless specifically requested by the user.
 
-Signing is requested but not active yet, so current releases are unsigned and Windows may warn on first launch; see the SmartScreen note above.
+Code signing is planned through SignPath Foundation once the project has broader adoption; the Foundation reviewed the application and asked us to reapply later. Current releases are unsigned, so Windows may warn on first launch; see the SmartScreen section above.
 
 ## License
 
