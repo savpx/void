@@ -45,6 +45,12 @@
 | <a href="docs/screenshots/results.png"><img src="docs/screenshots/results.png" width="300" alt="Void scan results with real sizes and file counts"></a> | <a href="docs/screenshots/dialog.png"><img src="docs/screenshots/dialog.png" width="300" alt="Void confirmation dialog"></a> | <a href="docs/screenshots/dry-run.png"><img src="docs/screenshots/dry-run.png" width="300" alt="Void dry-run summary showing WOULD MOVE"></a> |
 | Real sizes, file counts, skips and read errors. | Nothing is moved until you confirm; the Recycle Bin caveat is shown. | `WOULD MOVE`: the app counts what would happen and deletes nothing. |
 
+<p align="center">
+  <picture>
+    <img src="assets/divider-thin.svg" alt="" width="100%">
+  </picture>
+</p>
+
 ## Install
 
 1. Download `void-<version>-windows-x64.zip` from the [latest release](https://github.com/savpx/void/releases/latest).
@@ -58,6 +64,12 @@
 Windows shows this in the system language; pick More info, then Run anyway.
 
 v1.0 is a portable build: no installer, no auto-update, no elevated or system-wide cleaning, and English UI only.
+
+<p align="center">
+  <picture>
+    <img src="assets/divider-thin.svg" alt="" width="100%">
+  </picture>
+</p>
 
 ## Safety
 
@@ -90,6 +102,12 @@ No. Void has no telemetry and makes no network calls at runtime.
 
 A real clean writes one log per run to `%LOCALAPPDATA%\Void\logs`; the newest ten are kept. Dry runs create no log. A Recycle Bin probe slower than 5 s appends a NOTE to `scan.log` in the same directory.
 
+<p align="center">
+  <picture>
+    <img src="assets/divider-thin.svg" alt="" width="100%">
+  </picture>
+</p>
+
 ## Build from source
 
 Requires Node.js 20.19+ (or 22.12+), Rust stable with the MSVC toolchain, Visual Studio Build Tools with the Desktop C++ workload, and the WebView2 Evergreen runtime.
@@ -116,6 +134,12 @@ Code signing is planned through SignPath Foundation once the project has broader
 Void is licensed under [GPL-3.0-only](LICENSE).
 
 The UI uses [Departure Mono](https://departuremono.com/) by Helena Zhang, licensed under the [SIL Open Font License 1.1](licenses/DepartureMono-OFL.txt).
+
+<p align="center">
+  <picture>
+    <img src="assets/divider-thin.svg" alt="" width="100%">
+  </picture>
+</p>
 
 ## Contributing
 
