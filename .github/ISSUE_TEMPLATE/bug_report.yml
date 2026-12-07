@@ -50,7 +50,7 @@ body:
     attributes:
       label: Void version
       description: Shown under the Void wordmark, or in the release name.
-      placeholder: "1.0.1"
+      placeholder: "1.0.2"
     validations:
       required: true
 
