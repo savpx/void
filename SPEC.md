@@ -45,7 +45,7 @@ Void is deliberately small in scope. It does not clean the registry, does not
 
 | Decision | Value |
 |---|---|
-| Name | Void (release artifacts carry the version, e.g. `void-1.0.1-windows-x64.zip`) |
+| Name | Void (release artifacts carry the version, e.g. `void-1.0.2-windows-x64.zip`) |
 | UI stack | Tauri 2 + Svelte 5 + TypeScript |
 | Core | Rust |
 | Privileges | User-level only, never elevated in v1 |
@@ -95,6 +95,12 @@ Void is deliberately small in scope. It does not clean the registry, does not
 - Never hydrate OneDrive/cloud placeholder files.
 - Handle locked and inaccessible files without failing the whole scan.
 - Walk in parallel with bounded concurrency; UI stays responsive.
+- Query Recycle Bin totals on a separate worker. The scan returns without
+  waiting; the row stays pending until the `scan://recycle-bin` event arrives.
+  After 5 s without a result the UI shows "not measured", and any later result
+  for that scan is discarded.
+- At most one Recycle Bin probe runs at a time across the app. A scan that
+  starts while the probe is busy stays pending and then times out.
 - Cancellable at any time.
 - Target: under 3 s for a typical 20 GB temp on an SSD.
 
@@ -102,6 +108,8 @@ Void is deliberately small in scope. It does not clean the registry, does not
 
 - Per category: id, display name, description, bytes, file count, skipped
   count, risk (`safe` | `caution`), default selection.
+- The total file count excludes Recycle Bin items; the bin size and item count
+  are shown on the Recycle Bin row only.
 - Total selected size is always visible.
 - A category with zero bytes is shown greyed out, not hidden.
 
@@ -150,6 +158,8 @@ Void is deliberately small in scope. It does not clean the registry, does not
 - The log starts with a `NOTE` of the planned file and byte totals. It also
   notes optional roots that were not found and any category stopped by a
   shell-level abort, naming that category.
+- A scan whose Recycle Bin probe exceeds 5 s appends one `NOTE` line to
+  `scan.log` in the same directory. Scan notes are separate from clean logs.
 - The file is flushed after every batch.
 - A log is capped at 50 MB or 1,000,000 lines, with a clear truncation note.
 - The log directory is rejected if it is a reparse point.
@@ -230,7 +240,8 @@ reads `TMP`/`TEMP`, so it is sanity-checked and falls back to
     read-only scan and the `FileOps` boundary.
   - `cleaner`: root validation, pre-scan, batch re-check, `IFileOperation`
     recycling with a progress sink, `SHEmptyRecycleBin`, and clean logs.
-  - `commands`: Tauri commands `scan`, `clean`, `cancel_scan`, `categories`.
+  - `commands`: Tauri commands `scan`, `clean`, `cancel_scan`, `scan_bin_timeout`,
+    `categories`.
 - Frontend: Svelte 5 + TypeScript + Vite, no heavy UI library. Dark theme via
   CSS variables.
 - Progress is streamed to the UI through Tauri events.
@@ -254,11 +265,13 @@ struct ScanItem {
     files: u64,
     skipped: u64,
     errors: Vec<String>,
+    pending: bool,         // true only for the Recycle Bin until its probe arrives
 }
 
 struct ScanResult {
     items: Vec<ScanItem>,
     total_bytes: u64,
+    total_files: u64,      // filesystem files only; excludes the Recycle Bin
     duration_ms: u64,
     scanned_at_ms: u64,
     cancelled: bool,

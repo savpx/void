@@ -21,6 +21,8 @@
     progressCompleted: number;
     progressTotal: number;
     currentCategory: string | null;
+    currentCategoryId: string | null;
+    binTimedOut: boolean;
     errorText: string;
     locationCount: number;
     dryRun: boolean;
@@ -45,6 +47,8 @@
     progressCompleted,
     progressTotal,
     currentCategory,
+    currentCategoryId,
+    binTimedOut,
     errorText,
     locationCount,
     dryRun,
@@ -71,6 +75,7 @@
     locked: boolean;
     dimmed: boolean;
     pending: boolean;
+    notMeasured: boolean;
   }
 
   let binOnly = $derived(
@@ -81,6 +86,8 @@
     categories.map((category) => {
       if (phase === "scanning") {
         const event = progress[category.id];
+        const notMeasured =
+          category.id === "recycle_bin" && binTimedOut && !event;
         return {
           category,
           bytes: event ? event.bytes : null,
@@ -91,14 +98,18 @@
           disabled: true,
           locked: false,
           dimmed: false,
-          pending: !event,
+          pending: !event && !notMeasured,
+          notMeasured,
         };
       }
 
       const item = result?.items.find(
         (candidate) => candidate.category_id === category.id,
       );
-      const bytes = item?.bytes ?? 0;
+      const binPending = item?.pending === true;
+      const notMeasured = binPending && binTimedOut;
+      const pending = binPending && !binTimedOut;
+      const bytes = pending || notMeasured ? null : (item?.bytes ?? 0);
       const locked =
         phase === "results" &&
         binOnly &&
@@ -106,14 +117,16 @@
       return {
         category,
         bytes,
-        files: item?.files ?? 0,
-        skipped: item?.skipped ?? 0,
+        files: pending || notMeasured ? null : (item?.files ?? 0),
+        skipped: pending || notMeasured ? 0 : (item?.skipped ?? 0),
         errors: item?.errors ?? [],
         selected: selected.includes(category.id),
-        disabled: bytes === 0 || locked || phase === "cleaning",
+        disabled:
+          pending || notMeasured || bytes === 0 || locked || phase === "cleaning",
         locked,
         dimmed: phase === "cleaning",
-        pending: false,
+        pending,
+        notMeasured,
       };
     }),
   );
@@ -128,14 +141,20 @@
         return {
           id: category.id,
           name: category.name,
-          bytes: item?.bytes ?? 0,
-          files: item?.files ?? 0,
+          bytes: item?.pending ? 0 : (item?.bytes ?? 0),
+          files: item?.pending ? 0 : (item?.files ?? 0),
+          pending: item?.pending === true,
         };
       }),
   );
 
   let binItems = $derived(
     selectedDetails.find((item) => item.id === "recycle_bin")?.files ?? 0,
+  );
+  let binPendingSelected = $derived(
+    selected.includes("recycle_bin") &&
+      (result?.items.find((item) => item.category_id === "recycle_bin")
+        ?.pending ?? false),
   );
 
   let selectedBytes = $derived.by(() => {
@@ -149,12 +168,29 @@
     );
   });
 
-  let totalFiles = $derived.by(() =>
+  let totalItems = $derived.by(() =>
     result ? result.items.reduce((sum, item) => sum + item.files, 0) : 0,
   );
 
   let empty = $derived(
-    phase === "results" && (result?.total_bytes ?? 0) === 0,
+    phase === "results" &&
+      (result?.total_bytes ?? 0) === 0 &&
+      !result?.items.some((item) => item.pending),
+  );
+
+  let binFoundNotSelected = $derived.by(() => {
+    if (phase !== "results" || selected.includes("recycle_bin")) {
+      return 0;
+    }
+    const item = result?.items.find(
+      (candidate) => candidate.category_id === "recycle_bin",
+    );
+    return item && !item.pending ? item.bytes : 0;
+  });
+  let binNotSelectedNote = $derived(
+    binFoundNotSelected > 0
+      ? `${formatBytes(binFoundNotSelected)} in Recycle Bin, not selected`
+      : "",
   );
 
   let summaryBin = $derived(
@@ -353,8 +389,14 @@
 
   let heroSubline = $derived.by(() => {
     if (phase === "scanning") {
-      const suffix = currentCategory ? ` · ${currentCategory}` : "";
-      return `${Math.min(progressCompleted, progressTotal)} of ${progressTotal} locations${suffix}`;
+      if (!currentCategory) {
+        return "Scanning";
+      }
+      const event = currentCategoryId ? progress[currentCategoryId] : undefined;
+      if (!event) {
+        return `Scanning ${currentCategory}`;
+      }
+      return `Scanning ${currentCategory} · ${formatCount(event.files)} files · ${formatBytes(event.bytes)}`;
     }
     if (phase === "cleaning") {
       if (dryRun && binOnly) {
@@ -378,7 +420,7 @@
     if (!result) {
       return "";
     }
-    return `of ${formatBytes(result.total_bytes)} found · ${formatCount(totalFiles)} files · ${formatDuration(result.duration_ms)}`;
+    return `of ${formatBytes(result.total_bytes)} found · ${formatCount(totalItems)} items · ${formatDuration(result.duration_ms)}`;
   });
 
   let progressPercent = $derived(
@@ -387,11 +429,13 @@
       : 0,
   );
 
-  let progressText = $derived(
-    `${Math.min(progressCompleted, progressTotal)} of ${progressTotal} locations scanned${
+  let progressText = $derived.by(() => {
+    const event = currentCategoryId ? progress[currentCategoryId] : undefined;
+    const files = event ? `, ${formatCount(event.files)} files` : "";
+    return `${Math.min(progressCompleted, progressTotal)} of ${progressTotal} locations scanned${
       currentCategory ? `, now ${currentCategory}` : ""
-    }`,
-  );
+    }${files}`;
+  });
 
   let cleanPercent = $derived(
     cleanProgress && cleanProgress.total_files > 0
@@ -626,6 +670,9 @@
           aria-label={summaryAnnouncement}>{heroValue}</output
         >
         <p class="hero-subline">{heroSubline}</p>
+        {#if binNotSelectedNote}
+          <p class="hero-note">{binNotSelectedNote}</p>
+        {/if}
         {#if phase === "results" && result?.cancelled}
           <p class="hero-note">scan cancelled</p>
         {/if}
@@ -743,6 +790,7 @@
               locked={row.locked}
               dimmed={row.dimmed}
               pending={row.pending}
+              notMeasured={row.notMeasured}
               onToggle={onToggle}
             />
           {/each}
@@ -832,6 +880,7 @@
     categoryCount={selected.length}
     totalBytes={selectedBytes}
     {binItems}
+    binPending={binPendingSelected}
     items={selectedDetails}
     onConfirm={confirmCleanDialog}
     onClose={closeCleanDialog}

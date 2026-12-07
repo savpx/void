@@ -5,6 +5,7 @@
   interface DialogItem {
     name: string;
     bytes: number;
+    pending?: boolean;
   }
 
   interface Props {
@@ -14,6 +15,7 @@
     categoryCount: number;
     totalBytes: number;
     binItems: number;
+    binPending: boolean;
     items: DialogItem[];
     onConfirm: () => void;
     onClose: () => void;
@@ -27,6 +29,7 @@
     categoryCount,
     totalBytes,
     binItems,
+    binPending,
     items,
     onConfirm,
     onClose,
@@ -50,16 +53,21 @@
 
   let body = $derived.by(() => {
     if (dryRun) {
-      return binOnly
-        ? `Nothing will be deleted. This is a preview of the ${formatCount(binItems)} ${
-            binItems === 1 ? "item" : "items"
-          }, ${formatBytes(totalBytes)} that emptying would destroy.`
-        : "Nothing will be deleted. This only counts what would be moved.";
+      if (binOnly) {
+        return binPending
+          ? "Nothing will be deleted. The Recycle Bin size is still being measured."
+          : `Nothing will be deleted. This is a preview of the ${formatCount(binItems)} ${
+              binItems === 1 ? "item" : "items"
+            }, ${formatBytes(totalBytes)} that emptying would destroy.`;
+      }
+      return "Nothing will be deleted. This only counts what would be moved.";
     }
     if (binOnly) {
-      return `This cannot be undone. ${formatCount(binItems)} ${
-        binItems === 1 ? "item" : "items"
-      }, ${formatBytes(totalBytes)} will be destroyed.`;
+      return binPending
+        ? "This cannot be undone. The Recycle Bin size is still being measured; Void will query it when cleaning starts."
+        : `This cannot be undone. ${formatCount(binItems)} ${
+            binItems === 1 ? "item" : "items"
+          }, ${formatBytes(totalBytes)} will be destroyed.`;
     }
     return `Files in ${formatCount(categoryCount)} ${
       categoryCount === 1 ? "category" : "categories"
@@ -105,7 +113,9 @@
     {#each items as item (item.name)}
       <li>
         <span class="name">{item.name}</span>
-        <span class="size">{formatBytes(item.bytes)}</span>
+        <span class="size"
+          >{item.pending ? "measuring…" : formatBytes(item.bytes)}</span
+        >
       </li>
     {/each}
   </ul>

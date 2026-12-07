@@ -13,6 +13,7 @@
     locked: boolean;
     dimmed: boolean;
     pending: boolean;
+    notMeasured: boolean;
     onToggle: (id: string) => void;
   }
 
@@ -27,15 +28,24 @@
     locked,
     dimmed,
     pending,
+    notMeasured,
     onToggle,
   }: Props = $props();
 
-  const zero = $derived(!pending && bytes === 0);
+  const zero = $derived(!pending && !notMeasured && bytes === 0);
   const countLabel = $derived(
-    files === null ? "… files" : `${formatCount(files)} files`,
+    notMeasured
+      ? "not measured"
+      : pending
+        ? "measuring…"
+        : files === null
+          ? "… files"
+          : `${formatCount(files)} files`,
   );
   const skipLabel = $derived(
-    files !== null && skipped > 0 ? ` · ${formatCount(skipped)} skipped` : "",
+    files !== null && !pending && !notMeasured && skipped > 0
+      ? ` · ${formatCount(skipped)} skipped`
+      : "",
   );
 </script>
 
@@ -44,6 +54,7 @@
   class:selected
   class:zero
   class:locked
+  class:not-measured={notMeasured}
   class:dimmed
   class:caution={category.risk === "caution"}
   class:is-disabled={disabled}
@@ -67,7 +78,9 @@
     {/if}
   </span>
 
-  <span class="size">{pending ? "…" : formatBytes(bytes ?? 0)}</span>
+  <span class="size"
+    >{notMeasured ? "—" : pending ? "…" : formatBytes(bytes ?? 0)}</span
+  >
   <span class="risk">{category.risk}</span>
 </label>
 
@@ -229,6 +242,24 @@
   }
 
   .locked .check {
+    border-color: var(--line);
+  }
+
+  .not-measured .name {
+    color: var(--ink-35);
+  }
+
+  .not-measured .description,
+  .not-measured .error {
+    color: var(--ink-25);
+  }
+
+  .not-measured .size,
+  .not-measured .risk {
+    color: var(--ink-50);
+  }
+
+  .not-measured .check {
     border-color: var(--line);
   }
 

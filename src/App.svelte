@@ -10,7 +10,9 @@
     CleanProgress,
     CleanRequest,
     CleanResult,
+    RecycleBinUpdate,
     ResultsPhase,
+    ScanItem,
     ScanProgress,
     ScanResult,
   } from "./lib/types";
@@ -27,6 +29,9 @@
   let progressCompleted = $state(0);
   let progressTotal = $state(DEFAULT_CATEGORY_COUNT);
   let progressCategoryId = $state<string | null>(null);
+  let binTimedOut = $state(false);
+  let pendingBinUpdate = $state<RecycleBinUpdate | null>(null);
+  let binTimer: ReturnType<typeof setTimeout> | undefined;
   let dryRun = $state(false);
   let cleanResult = $state<CleanResult | null>(null);
   let cleanProgress = $state<CleanProgress | null>(null);
@@ -47,7 +52,46 @@
     }
   }
 
+  function withBinItem(base: ScanResult, item: ScanItem): ScanResult {
+    const items = base.items.map((candidate) =>
+      candidate.category_id === "recycle_bin" ? item : candidate,
+    );
+    return {
+      ...base,
+      items,
+      total_bytes: items.reduce((sum, candidate) => sum + candidate.bytes, 0),
+    };
+  }
+
+  function applyBinUpdate(update: RecycleBinUpdate) {
+    if (result && result.scanned_at_ms !== update.scanned_at_ms) {
+      // A late update from an older scan is never applied to this one.
+      return;
+    }
+    if (!result) {
+      pendingBinUpdate = update;
+      return;
+    }
+    if (binTimedOut) {
+      // The 5 s timeout is authoritative: a result after it is discarded.
+      return;
+    }
+    result = withBinItem(result, update.item);
+    pendingBinUpdate = null;
+    binTimedOut = false;
+    clearBinTimeout();
+  }
+
   function finishScan(scanResult: ScanResult) {
+    if (
+      pendingBinUpdate &&
+      pendingBinUpdate.scanned_at_ms === scanResult.scanned_at_ms
+    ) {
+      scanResult = withBinItem(scanResult, pendingBinUpdate.item);
+      pendingBinUpdate = null;
+      binTimedOut = false;
+      clearBinTimeout();
+    }
     result = scanResult;
     selected = scanResult.items
       .filter(
@@ -57,10 +101,39 @@
             ?.default_selected === true,
       )
       .map((item) => item.category_id);
+    if (
+      scanResult.items.some(
+        (item) => item.category_id === "recycle_bin" && item.pending,
+      )
+    ) {
+      binTimedOut = false;
+      scheduleBinTimeout(scanResult.scanned_at_ms);
+    } else {
+      clearBinTimeout();
+      binTimedOut = false;
+    }
     cleanResult = null;
     cleanProgress = null;
     cleanError = "";
     phase = "results";
+  }
+
+  function clearBinTimeout() {
+    if (binTimer !== undefined) {
+      clearTimeout(binTimer);
+      binTimer = undefined;
+    }
+  }
+
+  function scheduleBinTimeout(scannedAtMs: number) {
+    clearBinTimeout();
+    binTimer = setTimeout(() => {
+      binTimedOut = true;
+      binTimer = undefined;
+      // Tell the backend to discard this scan's probe result and write the
+      // diagnostic NOTE. The local flag above is the final guard.
+      void invoke("scan_bin_timeout", { scannedAtMs }).catch(() => {});
+    }, 5000);
   }
 
   async function startScan() {
@@ -75,6 +148,9 @@
     progressCompleted = 0;
     progressCategoryId = null;
     progressTotal = categories.length || DEFAULT_CATEGORY_COUNT;
+    binTimedOut = false;
+    pendingBinUpdate = null;
+    clearBinTimeout();
     cleanResult = null;
     cleanProgress = null;
     cleanError = "";
@@ -88,6 +164,7 @@
       const scanResult = await invoke<ScanResult>("scan");
       finishScan(scanResult);
     } catch (error) {
+      clearBinTimeout();
       errorText = describeError(error);
       phase = "failed";
     }
@@ -209,6 +286,7 @@
 
     let disposed = false;
     let unlistenScan: UnlistenFn | undefined;
+    let unlistenBin: UnlistenFn | undefined;
     let unlistenClean: UnlistenFn | undefined;
 
     void listen<ScanProgress>("scan://progress", (event) => {
@@ -230,6 +308,20 @@
       })
       .catch(() => {
         // Running outside Tauri: the scan itself will report the failure.
+      });
+
+    void listen<RecycleBinUpdate>("scan://recycle-bin", (event) => {
+      applyBinUpdate(event.payload);
+    })
+      .then((stop) => {
+        if (disposed) {
+          stop();
+        } else {
+          unlistenBin = stop;
+        }
+      })
+      .catch(() => {
+        // A missing event channel leaves the row pending and then "not measured".
       });
 
     void listen<CleanProgress>("clean://progress", (event) => {
@@ -254,7 +346,9 @@
 
     return () => {
       disposed = true;
+      clearBinTimeout();
       unlistenScan?.();
+      unlistenBin?.();
       unlistenClean?.();
       window.removeEventListener("keydown", onKeyDown, true);
       window.removeEventListener("pointerdown", onPointerDown, true);
@@ -298,6 +392,8 @@
     {progressCompleted}
     {progressTotal}
     {currentCategory}
+    currentCategoryId={progressCategoryId}
+    {binTimedOut}
     {errorText}
     {locationCount}
     {dryRun}

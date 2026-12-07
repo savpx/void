@@ -22,11 +22,15 @@ export interface ScanItem {
   files: number;
   skipped: number;
   errors: string[];
+  /** The Recycle Bin is still being measured on its own worker. */
+  pending: boolean;
 }
 
 export interface ScanResult {
   items: ScanItem[];
   total_bytes: number;
+  /** Filesystem files only; Recycle Bin items are shown on their own row. */
+  total_files: number;
   duration_ms: number;
   scanned_at_ms: number;
   cancelled: boolean;
@@ -38,6 +42,14 @@ export interface ScanProgress {
   files: number;
   completed: number;
   total: number;
+  /** True only when this category has finished; completed changes then. */
+  finished: boolean;
+}
+
+/** `scan://recycle-bin` payload, matched to a scan by `scanned_at_ms`. */
+export interface RecycleBinUpdate {
+  scanned_at_ms: number;
+  item: ScanItem;
 }
 
 export interface CleanRequest {

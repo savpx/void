@@ -8,12 +8,13 @@ use std::time::{Instant, SystemTime};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 
-use crate::cleaner::log::{CleanLog, KEEP_LOGS, LogSink, stale_logs};
+use crate::cleaner::log::{CleanLog, KEEP_LOGS, LogSink, note_scan, stale_logs};
 use crate::cleaner::plan::{CleanProgress, CleanRequest, CleanResult, run_clean, validate_request};
 use crate::cleaner::recycle::{Recycler, WindowsRecycler};
 use crate::cleaner::validate::{RealPathGuard, RealRootGate};
 use crate::scanner::{
-    CATEGORIES, CategoryDef, KnownFolders, PROGRESS_INTERVAL, RealFs, Risk, ScanResult, scan_all,
+    CATEGORIES, CategoryDef, KnownFolders, PROGRESS_INTERVAL, RealFs, RecycleBinProbe, Risk,
+    ScanResult, scan_all_with_bin,
 };
 
 /// Serialized category metadata exposed to the frontend.
@@ -58,6 +59,8 @@ pub struct ScanState {
     pub cancel: Arc<AtomicBool>,
     pub running: Arc<AtomicBool>,
     mode: Arc<AtomicU8>,
+    /// At most one Recycle Bin shell query may run across the app.
+    bin_probe: Arc<RecycleBinProbe>,
 }
 
 /// Clears the busy flag on success, error or unwind.
@@ -120,7 +123,8 @@ pub async fn scan(app: AppHandle, state: State<'_, ScanState>) -> Result<ScanRes
     let guard = begin_scan(&state)?;
 
     let cancel = Arc::clone(&state.cancel);
-    let last_emit = Mutex::new(None::<Instant>);
+    let bin_probe = Arc::clone(&state.bin_probe);
+    let last_emit = Mutex::new(None::<(Instant, String)>);
 
     let result = tauri::async_runtime::spawn_blocking(move || {
         // Hold the scan slot for the whole blocking walk. If the webview
@@ -130,16 +134,35 @@ pub async fn scan(app: AppHandle, state: State<'_, ScanState>) -> Result<ScanRes
 
         let fs = RealFs;
         let known = KnownFolders::resolve();
+        // The Recycle Bin query can take many seconds. It runs on its own
+        // worker and reports later as `scan://recycle-bin` with the completed
+        // row; the scan result returns without waiting for it.
+        let bin_app = app.clone();
 
-        scan_all(&fs, &known, &cancel, &|progress| {
-            let mut last_emit = last_emit.lock().expect("progress throttle poisoned");
-            let should_emit =
-                last_emit.is_none_or(|previous: Instant| previous.elapsed() >= PROGRESS_INTERVAL);
-            if should_emit {
-                *last_emit = Some(Instant::now());
-                let _ = app.emit("scan://progress", &progress);
-            }
-        })
+        scan_all_with_bin(
+            &fs,
+            &known,
+            &cancel,
+            bin_probe,
+            RealFs,
+            &|progress| {
+                let mut last_emit = last_emit.lock().expect("progress throttle poisoned");
+                // A category change and every completion event are immediate;
+                // only same-category file updates are throttled.
+                let should_emit = last_emit.as_ref().is_none_or(|(previous, category)| {
+                    category != &progress.category_id
+                        || progress.finished
+                        || previous.elapsed() >= PROGRESS_INTERVAL
+                });
+                if should_emit {
+                    *last_emit = Some((Instant::now(), progress.category_id.clone()));
+                    let _ = app.emit("scan://progress", &progress);
+                }
+            },
+            move |update| {
+                let _ = bin_app.emit("scan://recycle-bin", &update);
+            },
+        )
     })
     .await
     .map_err(|error| format!("scan task failed: {error}"))?;
@@ -151,6 +174,22 @@ pub async fn scan(app: AppHandle, state: State<'_, ScanState>) -> Result<ScanRes
 #[tauri::command]
 pub fn cancel_scan(state: State<'_, ScanState>) {
     state.cancel.store(true, Ordering::SeqCst);
+}
+
+/// The UI's 5 s pending-row timeout is authoritative. Stop waiting for this
+/// scan and append one NOTE to the scan diagnostic log. A later probe result
+/// is discarded by `RecycleBinProbe::finish` and never reaches the frontend.
+#[tauri::command]
+pub fn scan_bin_timeout(state: State<'_, ScanState>, scanned_at_ms: u64) {
+    if !state.bin_probe.timeout(scanned_at_ms) {
+        return;
+    }
+    if let Some(base) = KnownFolders::resolve().local_app_data {
+        let _ = note_scan(
+            &base.join("Void").join("logs"),
+            "Recycle Bin probe exceeded 5 s; showing not measured",
+        );
+    }
 }
 
 /// Clean the selected categories on the blocking pool. A real run refuses

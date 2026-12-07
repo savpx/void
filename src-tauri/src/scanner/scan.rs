@@ -8,15 +8,15 @@ use std::collections::{HashSet, VecDeque};
 use std::io::ErrorKind;
 use std::ops::ControlFlow;
 use std::path::{Component, Path, PathBuf, Prefix};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use super::category::CATEGORIES;
-use super::fsops::{DirEntryInfo, EntryKind, FileOps};
+use super::fsops::{DirEntryInfo, EntryKind, FileOps, RecycleBinProvider};
 use super::paths::KnownFolders;
 
 /// Errors recorded per category before the list is capped.
@@ -31,6 +31,9 @@ const CANCEL_CHECK_INTERVAL: u64 = 256;
 /// Progress is reported at least this often while walking.
 const WALK_PROGRESS_INTERVAL: u64 = 1000;
 
+/// Matches the UI's pending-row timeout. A probe slower than this is discarded.
+pub const RECYCLE_BIN_TIMEOUT_MS: u64 = 5_000;
+
 /// Chromium-based cache directories inside each browser profile.
 const CHROMIUM_CACHE_DIRS: &[&str] = &["Cache", "Code Cache", "GPUCache"];
 
@@ -42,6 +45,10 @@ pub struct ScanItem {
     pub files: u64,
     pub skipped: u64,
     pub errors: Vec<String>,
+    /// The Recycle Bin is measured on its own worker after the scan returns.
+    /// This flag is true only for that row until the update arrives.
+    #[serde(default)]
+    pub pending: bool,
     /// Wall time spent in this category. Benchmark instrumentation; it is not
     /// part of the serialized command result.
     #[serde(skip)]
@@ -63,6 +70,9 @@ impl ScanItem {
 pub struct ScanResult {
     pub items: Vec<ScanItem>,
     pub total_bytes: u64,
+    /// Files found in filesystem categories. Recycle Bin items are deliberately
+    /// excluded; they are shown only on the Recycle Bin row.
+    pub total_files: u64,
     pub duration_ms: u64,
     pub scanned_at_ms: u64,
     pub cancelled: bool,
@@ -76,6 +86,10 @@ pub struct Progress {
     pub files: u64,
     pub completed: usize,
     pub total: usize,
+    /// True only for the event emitted when a category finishes. The completed
+    /// count changes only on these events.
+    #[serde(default)]
+    pub finished: bool,
 }
 
 /// Roots resolved for one category, plus non-fatal problems found while
@@ -275,6 +289,7 @@ pub(crate) fn scan_roots<F: FileOps + Sync>(
             files: current.files,
             completed: 0,
             total: 1,
+            finished: false,
         });
     });
 
@@ -284,6 +299,7 @@ pub(crate) fn scan_roots<F: FileOps + Sync>(
         files: item.files,
         completed: 1,
         total: 1,
+        finished: true,
     });
 
     item
@@ -337,6 +353,12 @@ pub fn scan_all<F: FileOps + Sync>(
         drop(sender);
 
         for (index, item) in receiver {
+            if item.pending {
+                // The Recycle Bin probe is still running. It is not a filesystem
+                // location, so it does not advance the completed counter.
+                results[index] = Some(item);
+                continue;
+            }
             let completed = context.completed.fetch_add(1, Ordering::SeqCst) + 1;
             on_progress(Progress {
                 category_id: item.category_id.clone(),
@@ -344,6 +366,7 @@ pub fn scan_all<F: FileOps + Sync>(
                 files: item.files,
                 completed,
                 total: CATEGORIES.len(),
+                finished: true,
             });
             results[index] = Some(item);
         }
@@ -355,10 +378,16 @@ pub fn scan_all<F: FileOps + Sync>(
         .map(|(index, item)| item.unwrap_or_else(|| ScanItem::empty(CATEGORIES[index].id)))
         .collect::<Vec<_>>();
     let total_bytes = items.iter().map(|item| item.bytes).sum();
+    let total_files = items
+        .iter()
+        .filter(|item| item.category_id != "recycle_bin")
+        .map(|item| item.files)
+        .sum();
 
     ScanResult {
         items,
         total_bytes,
+        total_files,
         duration_ms: elapsed_ms(started),
         scanned_at_ms: started_at_ms,
         cancelled: cancel.load(Ordering::SeqCst),
@@ -380,8 +409,11 @@ impl<F: FileOps + Sync> ScanContext<'_, F> {
         let started = Instant::now();
         let id = CATEGORIES[index].id;
         if id == "recycle_bin" {
-            let mut item = scan_recycle_bin(self.fs);
-            item.duration_ms = elapsed_ms(started);
+            // The shell query can take many seconds on a large bin. Leave the
+            // row pending; the command starts the probe after this scan.
+            let mut item = ScanItem::empty("recycle_bin");
+            item.pending = true;
+            item.duration_ms = 0;
             return item;
         }
 
@@ -397,15 +429,27 @@ impl<F: FileOps + Sync> ScanContext<'_, F> {
             }
         }
 
-        let completed = self.completed.load(Ordering::Relaxed);
-        let total = self.total;
         let forward = |progress: Progress| {
+            // Read the live counter: another category may have finished while
+            // this one is still walking. `completed` changes only on a
+            // finished event, but it must not be a stale snapshot.
             (self.on_progress)(Progress {
-                completed,
-                total,
+                completed: self.completed.load(Ordering::Relaxed),
+                total: self.total,
                 ..progress
             });
         };
+
+        // Tell the UI which category is being scanned before the first file.
+        forward(Progress {
+            category_id: id.to_string(),
+            bytes: 0,
+            files: 0,
+            completed: 0,
+            total: 0,
+            finished: false,
+        });
+
         let mut item = scan_roots(id, &roots, self.fs, self.cancel, &forward);
         item.skipped += excluded_roots;
 
@@ -419,10 +463,73 @@ impl<F: FileOps + Sync> ScanContext<'_, F> {
     }
 }
 
-fn scan_recycle_bin<F: FileOps>(fs: &F) -> ScanItem {
+/// Result pushed once the asynchronous Recycle Bin probe finishes. The
+/// `scanned_at_ms` value matches `ScanResult::scanned_at_ms` so the UI can
+/// ignore a late update from an older scan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecycleBinUpdate {
+    pub scanned_at_ms: u64,
+    pub item: ScanItem,
+}
+
+/// Single-flight state for the asynchronous Recycle Bin probe.
+///
+/// At most one shell query may run across the app. A scan registers itself as
+/// waiting when it starts the probe; [`timeout`](Self::timeout) is the
+/// authoritative 5 s cutoff, and a late result is discarded by
+/// [`finish`](Self::finish) instead of being emitted.
+#[derive(Debug, Default)]
+pub struct RecycleBinProbe {
+    running: AtomicBool,
+    waiting: Mutex<Option<u64>>,
+}
+
+impl RecycleBinProbe {
+    /// Claim the single probe slot and register `scanned_at_ms` as waiting.
+    /// Returns false when another probe is already in flight.
+    pub fn begin(&self, scanned_at_ms: u64) -> bool {
+        if self
+            .running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return false;
+        }
+        *self.waiting.lock().expect("bin probe state") = Some(scanned_at_ms);
+        true
+    }
+
+    /// Stop waiting for a scan. Returns true when it was still waiting.
+    pub fn timeout(&self, scanned_at_ms: u64) -> bool {
+        let mut waiting = self.waiting.lock().expect("bin probe state");
+        if *waiting == Some(scanned_at_ms) {
+            *waiting = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Release the single-flight slot. Returns true only when the result still
+    /// belongs to a scan that is waiting for it and the probe was fast enough.
+    pub fn finish(&self, scanned_at_ms: u64, slow: bool) -> bool {
+        let mut waiting = self.waiting.lock().expect("bin probe state");
+        let applies = !slow && *waiting == Some(scanned_at_ms);
+        if *waiting == Some(scanned_at_ms) {
+            *waiting = None;
+        }
+        drop(waiting);
+        self.running.store(false, Ordering::SeqCst);
+        applies
+    }
+}
+
+/// Query the Recycle Bin on the current thread and build its completed row.
+pub fn probe_recycle_bin(provider: &dyn RecycleBinProvider) -> ScanItem {
+    let started = Instant::now();
     let mut item = ScanItem::empty("recycle_bin");
 
-    match fs.query_recycle_bin() {
+    match provider.query() {
         Ok(info) => {
             item.bytes = info.bytes;
             item.files = info.items;
@@ -433,7 +540,62 @@ fn scan_recycle_bin<F: FileOps>(fs: &F) -> ScanItem {
         ),
     }
 
+    item.pending = false;
+    item.duration_ms = elapsed_ms(started);
     item
+}
+
+/// Scan the filesystem categories and start the Recycle Bin probe on its own
+/// worker. Returns as soon as the filesystem scan is done; `on_bin` runs later
+/// with the completed Recycle Bin row.
+///
+/// The command forwards that value as the `scan://recycle-bin` event. A scan
+/// that fails to spawn the worker leaves the row pending, and the UI shows
+/// "not measured" after its timeout.
+pub fn scan_all_with_bin<F, P, B>(
+    fs: &F,
+    known: &KnownFolders,
+    cancel: &AtomicBool,
+    probe: Arc<RecycleBinProbe>,
+    bin: P,
+    on_progress: &(dyn Fn(Progress) + Sync),
+    on_bin: B,
+) -> ScanResult
+where
+    F: FileOps + Sync,
+    P: RecycleBinProvider + 'static,
+    B: Fn(RecycleBinUpdate) + Send + Sync + 'static,
+{
+    let result = scan_all(fs, known, cancel, on_progress);
+    let scanned_at_ms = result.scanned_at_ms;
+
+    // Single-flight: a scan that finds the probe busy leaves its row pending
+    // and never starts a second shell query.
+    if !probe.begin(scanned_at_ms) {
+        return result;
+    }
+
+    let thread_probe = Arc::clone(&probe);
+    let spawned = std::thread::Builder::new()
+        .name("void-recycle-bin".to_string())
+        .spawn(move || {
+            let item = probe_recycle_bin(&bin);
+            let slow = item.duration_ms >= RECYCLE_BIN_TIMEOUT_MS;
+            if thread_probe.finish(scanned_at_ms, slow) {
+                on_bin(RecycleBinUpdate {
+                    scanned_at_ms,
+                    item,
+                });
+            }
+        });
+
+    if spawned.is_err() {
+        // No thread means no result ever; release the slot so a later scan can
+        // try again. The row stays pending and times out to "not measured".
+        probe.finish(scanned_at_ms, true);
+    }
+
+    result
 }
 
 fn walk_roots<F: FileOps>(
@@ -730,12 +892,15 @@ pub const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 #[cfg(test)]
 mod tests {
     use std::collections::{HashMap, HashSet};
-    use std::sync::Arc;
+    use std::sync::{Arc, Condvar, Mutex, mpsc};
+    use std::time::Duration;
 
     use super::*;
     use crate::scanner::fsops::{
-        DirEntryInfo, FILE_ATTRIBUTE_REPARSE_POINT, FileMeta, RecycleBinInfo,
+        DirEntryInfo, FILE_ATTRIBUTE_REPARSE_POINT, FileMeta, RecycleBinInfo, RecycleBinProvider,
     };
+
+    type Gate = Option<(PathBuf, usize, Arc<(Mutex<bool>, Condvar)>)>;
 
     #[derive(Default)]
     struct FakeFs {
@@ -744,9 +909,13 @@ mod tests {
         unreadable: HashSet<PathBuf>,
         not_found: HashSet<PathBuf>,
         recycle: RecycleBinInfo,
+        panic_on_bin_query: bool,
         entry_error: Option<(PathBuf, usize)>,
         cancel_after: Option<(PathBuf, usize, Arc<AtomicBool>)>,
         visited: Option<Arc<AtomicUsize>>,
+        /// Block after visiting `after` entries until the flag is set. Used to
+        /// force one category to outlive the others in progress tests.
+        gate: Gate,
     }
 
     impl FakeFs {
@@ -803,8 +972,8 @@ mod tests {
             self
         }
 
-        fn with_recycle_bin(mut self, bytes: u64, items: u64) -> Self {
-            self.recycle = RecycleBinInfo { bytes, items };
+        fn with_panicking_bin(mut self) -> Self {
+            self.panic_on_bin_query = true;
             self
         }
 
@@ -845,6 +1014,16 @@ mod tests {
 
         fn with_visited_counter(mut self, visited: Arc<AtomicUsize>) -> Self {
             self.visited = Some(visited);
+            self
+        }
+
+        fn with_gate(
+            mut self,
+            path: &str,
+            after: usize,
+            released: Arc<(Mutex<bool>, Condvar)>,
+        ) -> Self {
+            self.gate = Some((PathBuf::from(path), after, released));
             self
         }
 
@@ -921,6 +1100,17 @@ mod tests {
                     return Ok(());
                 }
 
+                if let Some((gate_path, after, released)) = &self.gate
+                    && gate_path == path
+                    && seen == *after
+                {
+                    let (released, wake) = &**released;
+                    let mut released = released.lock().expect("gate");
+                    while !*released {
+                        released = wake.wait(released).expect("gate wait");
+                    }
+                }
+
                 if let Some((cancel_path, after, cancel)) = &self.cancel_after
                     && cancel_path == path
                     && seen == *after
@@ -940,7 +1130,54 @@ mod tests {
         }
 
         fn query_recycle_bin(&self) -> std::io::Result<RecycleBinInfo> {
+            if self.panic_on_bin_query {
+                panic!("scan_all must not query the Recycle Bin");
+            }
             Ok(self.recycle)
+        }
+    }
+
+    struct StaticBin(RecycleBinInfo);
+
+    impl RecycleBinProvider for StaticBin {
+        fn query(&self) -> std::io::Result<RecycleBinInfo> {
+            Ok(self.0)
+        }
+    }
+
+    struct SlowBin {
+        calls: Arc<AtomicUsize>,
+        started: mpsc::Sender<()>,
+        release: Arc<(Mutex<bool>, Condvar)>,
+        info: RecycleBinInfo,
+    }
+
+    impl RecycleBinProvider for SlowBin {
+        fn query(&self) -> std::io::Result<RecycleBinInfo> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let _ = self.started.send(());
+            let (released, wake) = &*self.release;
+            let mut released = released.lock().expect("release");
+            while !*released {
+                released = wake.wait(released).expect("release wait");
+            }
+            Ok(self.info)
+        }
+    }
+
+    struct CountingBin {
+        calls: Arc<AtomicUsize>,
+        called: Option<mpsc::Sender<()>>,
+        info: RecycleBinInfo,
+    }
+
+    impl RecycleBinProvider for CountingBin {
+        fn query(&self) -> std::io::Result<RecycleBinInfo> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(called) = &self.called {
+                let _ = called.send(());
+            }
+            Ok(self.info)
         }
     }
 
@@ -1256,30 +1493,267 @@ mod tests {
     }
 
     #[test]
-    fn recycle_bin_reports_bytes_and_items() {
-        let fs = FakeFs::new().with_recycle_bin(4096, 3);
+    fn scan_all_never_queries_the_recycle_bin() {
+        let fs = FakeFs::new()
+            .with_file(r"C:\Users\tester\AppData\Local\Temp\a.tmp", 1)
+            .with_panicking_bin();
+
         let result = scan_all(&fs, &test_known(), &AtomicBool::new(false), &|_| {});
-        let item = result
+        let bin = result
             .items
             .iter()
             .find(|item| item.category_id == "recycle_bin")
             .expect("recycle_bin item");
 
-        assert_eq!(item.bytes, 4096);
-        assert_eq!(item.files, 3);
-        assert!(item.errors.is_empty());
+        assert!(bin.pending, "the scan must leave the bin for the worker");
+        assert_eq!(bin.bytes, 0);
+        assert_eq!(result.total_files, 1);
     }
 
     #[test]
-    fn total_equals_sum_of_items() {
+    fn recycle_bin_is_pending_until_the_async_probe_finishes() {
+        let fs = FakeFs::new().with_file(r"C:\Users\tester\AppData\Local\Temp\a.tmp", 1);
+        let (started_tx, started_rx) = mpsc::channel();
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let provider = SlowBin {
+            calls: Arc::new(AtomicUsize::new(0)),
+            started: started_tx,
+            release: Arc::clone(&release),
+            info: RecycleBinInfo {
+                bytes: 4_594_000_000,
+                items: 54_707,
+            },
+        };
+        let (update_tx, update_rx) = mpsc::channel();
+
+        let result = scan_all_with_bin(
+            &fs,
+            &test_known(),
+            &AtomicBool::new(false),
+            Arc::new(RecycleBinProbe::default()),
+            provider,
+            &|_| {},
+            move |update| {
+                let _ = update_tx.send(update);
+            },
+        );
+
+        let bin = result
+            .items
+            .iter()
+            .find(|item| item.category_id == "recycle_bin")
+            .expect("recycle_bin item");
+        assert!(bin.pending, "the scan must not wait for the bin");
+        assert_eq!(bin.bytes, 0);
+        assert_eq!(bin.files, 0);
+
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the bin probe must start");
+        assert!(
+            update_rx.try_recv().is_err(),
+            "the scan must return before the bin probe does"
+        );
+
+        {
+            let (released, wake) = &*release;
+            *released.lock().expect("release") = true;
+            wake.notify_all();
+        }
+
+        let update = update_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the bin update must arrive");
+        assert_eq!(update.scanned_at_ms, result.scanned_at_ms);
+        assert!(!update.item.pending);
+        assert_eq!(update.item.bytes, 4_594_000_000);
+        assert_eq!(update.item.files, 54_707);
+    }
+
+    #[test]
+    fn a_timed_out_scan_discards_a_late_probe_result() {
+        let probe = RecycleBinProbe::default();
+        assert!(probe.begin(7));
+        assert!(probe.timeout(7), "the waiting scan must time out once");
+        assert!(!probe.timeout(7), "a second timeout is a no-op");
+        assert!(
+            !probe.finish(7, false),
+            "a result after the timeout must be discarded even if fast"
+        );
+
+        assert!(probe.begin(8));
+        assert!(
+            !probe.finish(8, true),
+            "a slow result must be discarded even before an explicit timeout"
+        );
+    }
+
+    #[test]
+    fn a_second_scan_does_not_start_a_second_probe() {
+        let fs = FakeFs::new().with_file(r"C:\Users\tester\AppData\Local\Temp\a.tmp", 1);
+        let probe = Arc::new(RecycleBinProbe::default());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (started_tx, started_rx) = mpsc::channel();
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let (update_tx, update_rx) = mpsc::channel();
+
+        let first = SlowBin {
+            calls: Arc::clone(&calls),
+            started: started_tx,
+            release: Arc::clone(&release),
+            info: RecycleBinInfo {
+                bytes: 4_000_000_000,
+                items: 54_707,
+            },
+        };
+        let _first = scan_all_with_bin(
+            &fs,
+            &test_known(),
+            &AtomicBool::new(false),
+            Arc::clone(&probe),
+            first,
+            &|_| {},
+            move |update| {
+                let _ = update_tx.send(update);
+            },
+        );
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the first probe must start");
+
+        let (called_tx, called_rx) = mpsc::channel();
+        let second = CountingBin {
+            calls: Arc::clone(&calls),
+            called: Some(called_tx),
+            info: RecycleBinInfo { bytes: 1, items: 1 },
+        };
+        let second_result = scan_all_with_bin(
+            &fs,
+            &test_known(),
+            &AtomicBool::new(false),
+            Arc::clone(&probe),
+            second,
+            &|_| {},
+            |_| panic!("a second probe must not emit"),
+        );
+
+        let bin = second_result
+            .items
+            .iter()
+            .find(|item| item.category_id == "recycle_bin")
+            .expect("recycle_bin item");
+        assert!(bin.pending);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(
+            called_rx.recv_timeout(Duration::from_millis(200)).is_err(),
+            "the second provider must not run while the first is in flight"
+        );
+
+        {
+            let (released, wake) = &*release;
+            *released.lock().expect("release") = true;
+            wake.notify_all();
+        }
+        let update = update_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the first probe must finish");
+        assert_eq!(update.item.bytes, 4_000_000_000);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn bin_items_are_excluded_from_total_files() {
+        let fs = FakeFs::new()
+            .with_file(r"C:\Users\tester\AppData\Local\Temp\a.tmp", 1)
+            .with_file(r"C:\Users\tester\AppData\Local\Temp\b.tmp", 2);
+        let (update_tx, update_rx) = mpsc::channel();
+
+        let result = scan_all_with_bin(
+            &fs,
+            &test_known(),
+            &AtomicBool::new(false),
+            Arc::new(RecycleBinProbe::default()),
+            StaticBin(RecycleBinInfo {
+                bytes: 4_000_000_000,
+                items: 54_707,
+            }),
+            &|_| {},
+            move |update| {
+                let _ = update_tx.send(update);
+            },
+        );
+
+        assert_eq!(
+            result.total_files, 2,
+            "the bin item count must not be added to the filesystem total"
+        );
+        let update = update_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the bin update must arrive");
+        assert_eq!(update.item.files, 54_707);
+        assert_eq!(result.total_files, 2);
+    }
+
+    #[test]
+    fn progress_advances_while_a_long_category_is_still_running() {
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let release_for_events = Arc::clone(&release);
+        let released = AtomicBool::new(false);
+        let events = Mutex::new(Vec::new());
+        let temp = r"C:\Users\tester\AppData\Local\Temp";
+        let fs = FakeFs::new()
+            .with_many_files(temp, 2000)
+            .with_gate(temp, 1200, release);
+
+        let result = scan_all(&fs, &test_known(), &AtomicBool::new(false), &|progress| {
+            events.lock().expect("events mutex").push(progress.clone());
+            if progress.category_id != "user_temp"
+                && progress.completed > 0
+                && !released.swap(true, Ordering::SeqCst)
+            {
+                let (released, wake) = &*release_for_events;
+                *released.lock().expect("release") = true;
+                wake.notify_all();
+            }
+        });
+
+        assert!(!result.cancelled);
+        let events = events.lock().expect("events mutex");
+        let user_temp: Vec<_> = events
+            .iter()
+            .filter(|event| event.category_id == "user_temp" && !event.finished)
+            .collect();
+        assert!(
+            user_temp.iter().any(|event| event.files > 1000),
+            "a long category must report file progress: {user_temp:?}"
+        );
+        assert!(
+            user_temp
+                .iter()
+                .any(|event| event.files > 1000 && event.completed > 0),
+            "progress after other categories finish must carry the live completed count: {user_temp:?}"
+        );
+        let max_completed = events
+            .iter()
+            .map(|event| event.completed)
+            .max()
+            .unwrap_or(0);
+        assert_eq!(
+            max_completed,
+            CATEGORIES.len() - 1,
+            "the pending bin must not count as a completed location"
+        );
+    }
+
+    #[test]
+    fn total_files_excludes_the_recycle_bin() {
         let fs = FakeFs::new()
             .with_file(r"C:\Users\tester\AppData\Local\Temp\a.tmp", 100)
             .with_file(r"C:\Users\tester\AppData\Local\CrashDumps\app.dmp", 50)
             .with_file(
                 r"C:\Users\tester\AppData\Local\Microsoft\Windows\WER\ReportQueue\report.wer",
                 25,
-            )
-            .with_recycle_bin(4096, 2);
+            );
         let events = Mutex::new(Vec::new());
         let result = scan_all(&fs, &test_known(), &AtomicBool::new(false), &|progress| {
             events.lock().expect("events mutex").push(progress);
@@ -1287,13 +1761,18 @@ mod tests {
 
         let sum: u64 = result.items.iter().map(|item| item.bytes).sum();
         assert_eq!(result.total_bytes, sum);
-        assert_eq!(result.total_bytes, 4271);
+        assert_eq!(result.total_bytes, 175);
+        assert_eq!(result.total_files, 3);
 
         let events = events.lock().expect("events mutex");
-        assert!(events.len() >= CATEGORIES.len());
-        let last = events.last().expect("progress events");
-        assert_eq!(last.completed, CATEGORIES.len());
-        assert_eq!(last.total, CATEGORIES.len());
+        assert!(!events.is_empty());
+        let max_completed = events
+            .iter()
+            .map(|event| event.completed)
+            .max()
+            .unwrap_or(0);
+        assert_eq!(max_completed, CATEGORIES.len() - 1);
+        assert!(events.iter().all(|event| event.total == CATEGORIES.len()));
     }
 
     #[test]

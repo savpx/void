@@ -9,6 +9,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::scan,
             commands::cancel_scan,
+            commands::scan_bin_timeout,
             commands::categories,
             commands::clean
         ])

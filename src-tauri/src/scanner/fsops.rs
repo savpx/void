@@ -81,6 +81,22 @@ pub trait FileOps {
     }
 }
 
+/// Injectable provider for the asynchronous Recycle Bin probe.
+///
+/// `SHQueryRecycleBinW` can take many seconds on a large bin, so the scanner
+/// runs this query on its own worker and never waits for it. Any [`FileOps`]
+/// that is safe to move across threads gets this implementation for free;
+/// tests can implement it with a fake and control the timing.
+pub trait RecycleBinProvider: Send + Sync {
+    fn query(&self) -> io::Result<RecycleBinInfo>;
+}
+
+impl<T: FileOps + Send + Sync> RecycleBinProvider for T {
+    fn query(&self) -> io::Result<RecycleBinInfo> {
+        self.query_recycle_bin()
+    }
+}
+
 /// Real Windows filesystem implementation.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RealFs;

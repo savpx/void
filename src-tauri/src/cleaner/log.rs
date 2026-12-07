@@ -22,6 +22,7 @@ const MAX_LOG_LINES: usize = 1_000_000;
 
 const LOG_PREFIX: &str = "clean-";
 const LOG_SUFFIX: &str = ".log";
+const SCAN_LOG: &str = "scan.log";
 
 /// Outcome written for one attempted path.
 pub(crate) enum AttemptResult<'a> {
@@ -168,6 +169,23 @@ impl LogSink for CleanLog {
     fn flush(&mut self) {
         let _ = self.writer.flush();
     }
+}
+
+/// Append one NOTE to the scan diagnostic log. Scan notes are separate from
+/// clean logs and are not part of clean-log retention.
+pub(crate) fn note_scan(directory: &Path, message: &str) -> io::Result<()> {
+    std::fs::create_dir_all(directory)?;
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(directory.join(SCAN_LOG))?;
+
+    let timestamp = utc_parts(SystemTime::now()).2;
+    writeln!(
+        file,
+        "{timestamp} [scan] NOTE {}",
+        message.replace(['\r', '\n'], " ")
+    )
 }
 
 /// Attributes-only helper so the reparse rejection can be tested without
@@ -392,6 +410,20 @@ mod tests {
             1
         );
         assert!(!content.contains("three.tmp"));
+    }
+
+    #[test]
+    fn scan_notes_are_appended_as_one_line_each() {
+        let fixture = TempFixture::new("scan-note");
+        note_scan(fixture.path(), "Recycle Bin probe exceeded 5 s").expect("write first scan note");
+        note_scan(fixture.path(), "second\nnote").expect("write second scan note");
+
+        let content =
+            std::fs::read_to_string(fixture.path().join("scan.log")).expect("read scan log");
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("[scan] NOTE Recycle Bin probe exceeded 5 s"));
+        assert!(lines[1].contains("[scan] NOTE second note"));
     }
 
     #[test]
