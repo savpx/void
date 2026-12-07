@@ -45,7 +45,7 @@ Void is deliberately small in scope. It does not clean the registry, does not
 
 | Decision | Value |
 |---|---|
-| Name | Void (release artifacts carry the version, e.g. `void-1.0.2-windows-x64.zip`) |
+| Name | Void (release artifacts carry the version, e.g. `void-<version>-windows-x64.zip`) |
 | UI stack | Tauri 2 + Svelte 5 + TypeScript |
 | Core | Rust |
 | Privileges | User-level only, never elevated in v1 |
