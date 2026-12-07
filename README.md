@@ -16,10 +16,9 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/savpx/void/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/savpx/void/ci.yml?branch=main&amp;style=flat-square&amp;label=CI" alt="CI status"></a>
   <img src="https://img.shields.io/badge/license-GPL--3.0--only-ff5c8a?style=flat-square" alt="GPL-3.0-only">
   <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-111111?style=flat-square" alt="Windows 10/11 x64">
-  <img src="https://img.shields.io/github/v/release/savpx/void?style=flat-square&amp;label=latest" alt="Latest release">
+  <img src="https://img.shields.io/github/v/release/savpx/void?style=flat-square&amp;label=latest&amp;color=ff5c8a" alt="Latest release">
 </p>
 
 <p align="center">
