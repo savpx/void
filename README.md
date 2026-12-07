@@ -90,6 +90,18 @@ npm ci
 npm run tauri build
 ```
 
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+
+Committers and reviewers: [@savpx](https://github.com/savpx). Approvers: [@savpx](https://github.com/savpx). Every change from outside the project goes through a pull request review before merge.
+
+Signed binaries are produced only by the release workflow from the tagged source in this repository; no binary is signed from a local build.
+
+This program does not transfer any information to other networked systems unless specifically requested by the user.
+
+Signing is requested but not active yet, so current releases are unsigned and Windows may warn on first launch; see the SmartScreen note above.
+
 ## License
 
 Void is licensed under [GPL-3.0-only](LICENSE).
