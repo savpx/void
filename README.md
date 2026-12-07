@@ -25,6 +25,12 @@
   <img src="docs/demo.gif" width="900" alt="Void: scan, toggle dry run, preview the confirmation dialog and see the would-move summary">
 </p>
 
+<p align="center">
+  <picture>
+    <img src="assets/divider.svg" alt="" width="100%">
+  </picture>
+</p>
+
 ## What it does
 
 - Scans ten fixed user-space locations: temporary files, error reports, crash dumps, browser caches, chat and package caches, the Recycle Bin and thumbnails.

@@ -1,6 +1,6 @@
 [package]
 name = "void"
-version = "1.0.2"
+version = "1.0.3"
 description = "A minimal, user-level Windows disk cleanup tool"
 authors = ["savpx"]
 license = "GPL-3.0-only"
