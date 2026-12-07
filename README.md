@@ -80,6 +80,12 @@ v1.0 is a portable build: no installer, no auto-update, no elevated or system-wi
 - No administrator rights, no UAC prompt, no telemetry and no network access at runtime.
 - Dry runs never write, delete or create a log.
 
+<p align="center">
+  <picture>
+    <img src="assets/divider-thin.svg" alt="" width="100%">
+  </picture>
+</p>
+
 ## FAQ
 
 **Is it safe?**
@@ -117,6 +123,12 @@ npm ci
 npm run tauri build
 ```
 
+<p align="center">
+  <picture>
+    <img src="assets/divider-thin.svg" alt="" width="100%">
+  </picture>
+</p>
+
 ## Code signing policy
 
 Free code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org).
@@ -134,12 +146,6 @@ Code signing is planned through SignPath Foundation once the project has broader
 Void is licensed under [GPL-3.0-only](LICENSE).
 
 The UI uses [Departure Mono](https://departuremono.com/) by Helena Zhang, licensed under the [SIL Open Font License 1.1](licenses/DepartureMono-OFL.txt).
-
-<p align="center">
-  <picture>
-    <img src="assets/divider-thin.svg" alt="" width="100%">
-  </picture>
-</p>
 
 ## Contributing
 
