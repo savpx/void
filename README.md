@@ -11,7 +11,7 @@
 
 <p align="center">
   <a href="https://github.com/savpx/void/releases/latest">
-    <img src="https://img.shields.io/badge/Download-void--1.0.0--windows--x64-ff5c8a?style=flat-square" alt="Download Void 1.0.0 for Windows x64">
+    <img src="https://img.shields.io/badge/Download-void--1.0.1--windows--x64-ff5c8a?style=flat-square" alt="Download Void 1.0.1 for Windows x64">
   </a>
 </p>
 
@@ -42,7 +42,7 @@
 
 ## Install
 
-1. Download `void-1.0.0-windows-x64.zip` from the [latest release](https://github.com/savpx/void/releases/latest).
+1. Download `void-1.0.1-windows-x64.zip` from the [latest release](https://github.com/savpx/void/releases/latest).
 2. Extract the zip anywhere you can write to.
 3. Run `Void.exe`.
 
