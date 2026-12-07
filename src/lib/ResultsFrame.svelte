@@ -244,7 +244,7 @@
   );
   let summaryAbortedNote = $derived(
     cleanResult?.aborted
-      ? "The operation was stopped early; some files were left untouched."
+      ? "The shell stopped part of the clean early; some files in that category were left untouched."
       : "",
   );
   let summaryErrorGroups = $derived.by(() => {

@@ -34,7 +34,8 @@ pub(crate) enum AttemptResult<'a> {
 /// Sink used by the cleaner. Tests substitute an in-memory implementation.
 pub(crate) trait LogSink {
     fn record(&mut self, category_id: &str, path: &Path, result: AttemptResult<'_>);
-    /// Free-form note, used for the permanent Recycle Bin action.
+    /// Free-form note: planned totals, missing optional roots, the permanent
+    /// Recycle Bin action and interrupted categories.
     fn note(&mut self, category_id: &str, message: &str);
     /// Flush buffered lines. Called after every batch.
     fn flush(&mut self);

@@ -19,7 +19,7 @@ use crate::scanner::paths::KnownFolders;
 use crate::scanner::scan::{MAX_ERRORS_PER_CATEGORY, resolve_roots, scan_roots};
 
 use super::log::{AttemptResult, LogSink};
-use super::recycle::{RecycleOutcome, Recycler};
+use super::recycle::{BatchOutcome, RecycleOutcome, Recycler};
 use super::validate::{PathGuard, RootGate, is_excluded, is_under};
 
 /// Files handed to one `IFileOperation` batch.
@@ -70,8 +70,10 @@ pub struct CleanResult {
     pub bytes_moved: u64,
     pub log_path: String,
     pub categories: Vec<CleanCategoryResult>,
-    /// The shell reported `GetAnyOperationsAborted`, so later files were left
-    /// untouched.
+    /// The shell reported `GetAnyOperationsAborted` and a tail of the batch
+    /// stayed unattempted after one retry, with no real per-item error. The
+    /// affected category stopped early; later categories still ran. A
+    /// per-item failure never sets this flag.
     pub aborted: bool,
 }
 
@@ -92,7 +94,12 @@ struct CategoryPlan {
     bytes: u64,
     files: u64,
     /// Roots rejected by validation during planning.
-    skipped_roots: u64,
+    rejected_roots: u64,
+    /// Optional roots that do not exist. Noted in the log, never counted as
+    /// skipped files.
+    missing_roots: u64,
+    /// Roots resolved for this category before the existence checks.
+    total_roots: u64,
     /// Reparse points seen by the dry-run pre-scan.
     skipped_scan: u64,
     errors: Vec<String>,
@@ -130,7 +137,9 @@ where
                 roots: Vec::new(),
                 bytes: 0,
                 files: 0,
-                skipped_roots: 0,
+                rejected_roots: 0,
+                missing_roots: 0,
+                total_roots: 0,
                 skipped_scan: 0,
                 errors: Vec::new(),
                 recycle_bin: true,
@@ -159,7 +168,9 @@ where
             roots: Vec::new(),
             bytes: 0,
             files: 0,
-            skipped_roots: 0,
+            rejected_roots: 0,
+            missing_roots: 0,
+            total_roots: 0,
             skipped_scan: 0,
             errors: resolved.errors,
             recycle_bin: false,
@@ -167,12 +178,14 @@ where
         };
 
         for root in resolved.roots {
+            plan.total_roots += 1;
+
             // Optional cache subdirectories are often absent; a missing root
-            // is a silent skip, not an error.
+            // is noted in the log, not counted as a skipped file or an error.
             match fs.metadata(&root) {
                 Ok(_) => {}
                 Err(error) if error.kind() == ErrorKind::NotFound => {
-                    plan.skipped_roots += 1;
+                    plan.missing_roots += 1;
                     continue;
                 }
                 Err(_) => {}
@@ -181,7 +194,7 @@ where
             match gate.validate(definition.id, &root) {
                 Ok(root) => plan.roots.push(root),
                 Err(reason) => {
-                    plan.skipped_roots += 1;
+                    plan.rejected_roots += 1;
                     record_error(&mut plan.errors, reason);
                 }
             }
@@ -265,7 +278,7 @@ where
                 moved: 0,
                 failed: 0,
                 permanent_deleted: 0,
-                skipped: plan.skipped_roots + plan.skipped_scan,
+                skipped: plan.rejected_roots + plan.skipped_scan,
                 bytes_moved: 0,
                 permanent: plan.recycle_bin,
                 errors: plan.errors.clone(),
@@ -285,6 +298,30 @@ where
             categories,
             aborted: false,
         });
+    }
+
+    // Record what was planned before any file is attempted, then note optional
+    // roots that were absent. Both are notes, never skipped files.
+    if let Some(sink) = log.as_deref_mut() {
+        sink.note(
+            "clean",
+            &format!(
+                "planned {} files, {} bytes",
+                counters.total_files, counters.total_bytes
+            ),
+        );
+        for plan in &plans {
+            if plan.missing_roots > 0 {
+                sink.note(
+                    plan.category_id,
+                    &format!(
+                        "{} of {} roots not found",
+                        plan.missing_roots, plan.total_roots
+                    ),
+                );
+            }
+        }
+        sink.flush();
     }
 
     let mut result = CleanResult {
@@ -309,21 +346,13 @@ where
             moved: 0,
             failed: 0,
             permanent_deleted: 0,
-            skipped: plan.skipped_roots,
+            skipped: plan.rejected_roots,
             bytes_moved: 0,
             permanent: plan.recycle_bin,
             errors: plan.errors.clone(),
         };
 
-        if result.aborted {
-            record_error(
-                &mut category.errors,
-                format!(
-                    "{}: cleaning stopped before this category",
-                    plan.category_id
-                ),
-            );
-        } else if plan.recycle_bin {
+        if plan.recycle_bin {
             if plan.recycle_bin_query_failed {
                 // Fail closed: emptying without knowing the contents would
                 // permanently delete them and then report zero items.
@@ -388,7 +417,7 @@ where
                 }
             }
 
-            result.aborted = clean_roots(
+            if clean_roots(
                 plan.category_id,
                 &roots,
                 fs,
@@ -399,7 +428,9 @@ where
                 &mut category,
                 &mut counters,
                 on_progress,
-            );
+            ) {
+                result.aborted = true;
+            }
         }
 
         result.moved += category.moved;
@@ -415,7 +446,8 @@ where
 }
 
 /// Walk each validated root and recycle files in batches. One batch never
-/// spans directories or roots.
+/// spans directories or roots. Returns true when a genuine shell abort stopped
+/// this category early; a per-item failure returns false and the walk goes on.
 #[allow(clippy::too_many_arguments)]
 fn clean_roots<F, R, P>(
     category_id: &str,
@@ -598,8 +630,10 @@ where
     false
 }
 
-/// Re-check, recycle and record one batch. Returns true only when the shell
-/// reported that the operation was aborted.
+/// Re-check, recycle and record one batch. The not-attempted tail is retried
+/// once. Returns true only when the shell aborted that tail with no real
+/// per-item error: a per-item failure is an ordinary outcome and must not stop
+/// the walk.
 #[allow(clippy::too_many_arguments)]
 fn flush_batch<F, R, P>(
     category_id: &str,
@@ -627,7 +661,7 @@ where
     // is dropped and counted as skipped. It never reaches the shell.
     let mut checked: Vec<(PathBuf, u64)> = Vec::with_capacity(batch.len());
     for (path, len) in batch.drain(..) {
-        if recheck_path(&path, owning_root, fs, path_guard, excluded, category) {
+        if recheck_path(&path, owning_root, fs, path_guard, excluded, category).is_some() {
             checked.push((path, len));
         }
     }
@@ -639,72 +673,128 @@ where
         return false;
     }
 
-    let paths: Vec<PathBuf> = checked.iter().map(|(path, _)| path.clone()).collect();
-    let (outcomes, aborted) = match recycler.recycle_batch(&paths) {
-        Ok(outcome) if outcome.outcomes.len() == checked.len() => {
-            (outcome.outcomes, outcome.aborted)
-        }
-        Ok(_) => (
-            vec![
-                RecycleOutcome::Failed("the recycler returned a mismatched batch".to_string());
-                checked.len()
-            ],
-            false,
-        ),
-        Err(error) => (vec![RecycleOutcome::Failed(error); checked.len()], false),
-    };
+    let mut remaining: Vec<(PathBuf, u64)> = checked;
+    let mut real_errors = 0u64;
+    let mut aborted = false;
 
-    for ((path, len), outcome) in checked.into_iter().zip(outcomes) {
-        match outcome {
-            RecycleOutcome::Moved => {
-                category.moved += 1;
-                category.bytes_moved = category.bytes_moved.saturating_add(len);
-                counters.done_files += 1;
-                counters.done_bytes = counters.done_bytes.saturating_add(len);
-                if let Some(sink) = log.as_deref_mut() {
-                    sink.record(category_id, &path, AttemptResult::Moved);
+    // Run the checked batch, then retry the not-attempted tail once in a fresh
+    // shell operation. Only after that retry is a leftover tail treated as a
+    // genuine abort; it is never presented as ordinary delete failures.
+    for attempt in 0..2 {
+        if attempt == 1 {
+            // The tail waited through one shell operation. Re-run the same
+            // guard and recompute the size so a path that changed shape or
+            // left the root is never handed to the shell.
+            let mut guarded = Vec::with_capacity(remaining.len());
+            for (path, _) in remaining.drain(..) {
+                if let Some(len) =
+                    recheck_path(&path, owning_root, fs, path_guard, excluded, category)
+                {
+                    guarded.push((path, len));
                 }
             }
-            RecycleOutcome::PermanentDeleted => {
-                category.permanent_deleted += 1;
-                counters.done_files += 1;
-                counters.done_bytes = counters.done_bytes.saturating_add(len);
-                record_error(
-                    &mut category.errors,
-                    format!(
-                        "{}: the shell permanently deleted the file instead of recycling it",
-                        path.display()
-                    ),
-                );
-                if let Some(sink) = log.as_deref_mut() {
-                    sink.record(
-                        category_id,
-                        &path,
-                        AttemptResult::Permanent(
-                            "the shell permanently deleted the file instead of recycling it",
+            remaining = guarded;
+            if remaining.is_empty() {
+                break;
+            }
+        }
+
+        let paths: Vec<PathBuf> = remaining.iter().map(|(path, _)| path.clone()).collect();
+        let outcome = match recycler.recycle_batch(&paths) {
+            Ok(outcome) if outcome.outcomes.len() == remaining.len() => outcome,
+            Ok(_) => BatchOutcome {
+                aborted: false,
+                outcomes: vec![
+                    RecycleOutcome::Failed(
+                        "the recycler returned a mismatched batch".to_string()
+                    );
+                    remaining.len()
+                ],
+            },
+            Err(error) => BatchOutcome {
+                aborted: false,
+                outcomes: vec![RecycleOutcome::Failed(error); remaining.len()],
+            },
+        };
+
+        aborted = outcome.aborted;
+        let mut not_attempted = Vec::new();
+        for ((path, len), outcome) in remaining.drain(..).zip(outcome.outcomes) {
+            match outcome {
+                RecycleOutcome::Moved => {
+                    category.moved += 1;
+                    category.bytes_moved = category.bytes_moved.saturating_add(len);
+                    counters.done_files += 1;
+                    counters.done_bytes = counters.done_bytes.saturating_add(len);
+                    if let Some(sink) = log.as_deref_mut() {
+                        sink.record(category_id, &path, AttemptResult::Moved);
+                    }
+                }
+                RecycleOutcome::PermanentDeleted => {
+                    category.permanent_deleted += 1;
+                    counters.done_files += 1;
+                    counters.done_bytes = counters.done_bytes.saturating_add(len);
+                    record_error(
+                        &mut category.errors,
+                        format!(
+                            "{}: the shell permanently deleted the file instead of recycling it",
+                            path.display()
                         ),
                     );
+                    if let Some(sink) = log.as_deref_mut() {
+                        sink.record(
+                            category_id,
+                            &path,
+                            AttemptResult::Permanent(
+                                "the shell permanently deleted the file instead of recycling it",
+                            ),
+                        );
+                    }
                 }
-            }
-            RecycleOutcome::Failed(error) => {
-                category.failed += 1;
-                counters.done_files += 1;
-                counters.done_bytes = counters.done_bytes.saturating_add(len);
-                record_error(&mut category.errors, format!("{}: {error}", path.display()));
-                if let Some(sink) = log.as_deref_mut() {
-                    sink.record(category_id, &path, AttemptResult::Failed(&error));
+                RecycleOutcome::Failed(error) => {
+                    category.failed += 1;
+                    real_errors += 1;
+                    counters.done_files += 1;
+                    counters.done_bytes = counters.done_bytes.saturating_add(len);
+                    record_error(&mut category.errors, format!("{}: {error}", path.display()));
+                    if let Some(sink) = log.as_deref_mut() {
+                        sink.record(category_id, &path, AttemptResult::Failed(&error));
+                    }
                 }
+                RecycleOutcome::NotAttempted => not_attempted.push((path, len)),
             }
         }
+
+        remaining = not_attempted;
+        if attempt == 1 || remaining.is_empty() {
+            break;
+        }
+    }
+
+    // A tail that is still unattempted after the retry was skipped, not failed.
+    for _ in &remaining {
+        category.skipped += 1;
+    }
+
+    // A shell-level abort with no real per-item error is not a user cancel,
+    // but the shell did stop this operation. Stop this category, note it by
+    // name, and let the remaining categories run as independent operations.
+    let interrupted = aborted && real_errors == 0 && !remaining.is_empty();
+    if interrupted && let Some(sink) = log.as_deref_mut() {
+        sink.note(
+            category_id,
+            "the shell stopped this category; the rest of it was left untouched",
+        );
     }
 
     if let Some(sink) = log.as_deref_mut() {
         sink.flush();
     }
-    aborted
+    interrupted
 }
 
-/// Fresh symlink metadata plus canonicalization for one batch entry.
+/// Fresh symlink metadata plus canonicalization for one batch entry. Returns
+/// the fresh file length when the path may be handed to the shell.
 fn recheck_path<F, P>(
     path: &Path,
     owning_root: &Path,
@@ -712,35 +802,35 @@ fn recheck_path<F, P>(
     path_guard: &P,
     excluded: &[PathBuf],
     category: &mut CleanCategoryResult,
-) -> bool
+) -> Option<u64>
 where
     F: FileOps,
     P: PathGuard,
 {
-    match fs.metadata(path) {
+    let len = match fs.metadata(path) {
         Ok(meta) if fs.is_reparse_point(&meta) => {
             category.skipped += 1;
-            return false;
+            return None;
         }
         Ok(meta) if meta.kind != EntryKind::File => {
             category.skipped += 1;
-            return false;
+            return None;
         }
-        Ok(_) => {}
+        Ok(meta) => meta.len,
         Err(error) if error.kind() == ErrorKind::NotFound => {
             category.skipped += 1;
-            return false;
+            return None;
         }
         Err(error) => {
             category.skipped += 1;
             record_error(&mut category.errors, format!("{}: {error}", path.display()));
-            return false;
+            return None;
         }
-    }
+    };
 
     if is_excluded(path, excluded) {
         category.skipped += 1;
-        return false;
+        return None;
     }
 
     match path_guard.canonicalize(path) {
@@ -755,17 +845,17 @@ where
                         owning_root.display()
                     ),
                 );
-                return false;
+                return None;
             }
         }
         Err(reason) => {
             category.skipped += 1;
             record_error(&mut category.errors, reason);
-            return false;
+            return None;
         }
     }
 
-    true
+    Some(len)
 }
 
 fn selected_categories(ids: &[String]) -> Result<Vec<&'static CategoryDef>, String> {
@@ -835,8 +925,8 @@ fn record_error(errors: &mut Vec<String>, message: String) {
 #[cfg(test)]
 mod tests {
     use std::collections::{HashMap, HashSet};
-    use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
 
     use super::*;
     use crate::cleaner::recycle::BatchOutcome;
@@ -847,6 +937,8 @@ mod tests {
         children: HashMap<PathBuf, Vec<PathBuf>>,
         metadata: HashMap<PathBuf, FileMeta>,
         reparse_on_metadata: HashSet<PathBuf>,
+        /// Paths that report as directories once this shared set is filled.
+        flipped_dirs: Option<Arc<Mutex<HashSet<PathBuf>>>>,
         recycle: RecycleBinInfo,
         recycle_query_fails: bool,
     }
@@ -905,6 +997,13 @@ mod tests {
         /// swap between listing and the shell batch.
         fn with_reparse_on_metadata(mut self, path: &str) -> Self {
             self.reparse_on_metadata.insert(PathBuf::from(path));
+            self
+        }
+
+        /// Report the paths in `flipped_dirs` as directories once they appear
+        /// there. The walk sees the original file entries.
+        fn with_flipped_dirs(mut self, flipped_dirs: Arc<Mutex<HashSet<PathBuf>>>) -> Self {
+            self.flipped_dirs = Some(flipped_dirs);
             self
         }
 
@@ -969,6 +1068,19 @@ mod tests {
                 .get(path)
                 .copied()
                 .ok_or_else(|| std::io::Error::new(ErrorKind::NotFound, "not found"))?;
+            let flipped = self.flipped_dirs.as_ref().is_some_and(|flipped| {
+                flipped
+                    .lock()
+                    .map(|flipped| flipped.contains(path))
+                    .unwrap_or(false)
+            });
+            if flipped {
+                return Ok(FileMeta {
+                    kind: EntryKind::Directory,
+                    len: 0,
+                    attributes: meta.attributes,
+                });
+            }
             if self.reparse_on_metadata.contains(path) {
                 Ok(FileMeta {
                     attributes: meta.attributes | FILE_ATTRIBUTE_REPARSE_POINT,
@@ -1020,10 +1132,23 @@ mod tests {
         }
     }
 
+    type PendingDirFlip = Option<(Vec<PathBuf>, Arc<Mutex<HashSet<PathBuf>>>)>;
+
     #[derive(Default)]
     struct FakeRecycler {
         fail: HashSet<PathBuf>,
         permanent: HashSet<PathBuf>,
+        /// A batch containing one of these paths reports a shell-level abort,
+        /// mirroring `GetAnyOperationsAborted`.
+        aborts: HashSet<PathBuf>,
+        /// Paths reported as not attempted on the first batch that contains
+        /// them; the retry then handles them normally.
+        not_attempted_once: Mutex<HashSet<PathBuf>>,
+        /// Paths reported as not attempted on every attempt.
+        not_attempted_always: HashSet<PathBuf>,
+        /// After the first recycle call, mark these paths as directories in
+        /// the shared `FakeFs` set.
+        flip_after_first_batch: Mutex<PendingDirFlip>,
         batches: Mutex<Vec<Vec<PathBuf>>>,
         empty_calls: AtomicUsize,
     }
@@ -1053,10 +1178,27 @@ mod tests {
         fn recycle_batch(&self, paths: &[PathBuf]) -> Result<BatchOutcome, String> {
             self.batches.lock().expect("batches").push(paths.to_vec());
 
+            if let Some((flipped_paths, flipped_dirs)) = self
+                .flip_after_first_batch
+                .lock()
+                .expect("flip_after_first_batch")
+                .take()
+            {
+                flipped_dirs
+                    .lock()
+                    .expect("flipped_dirs")
+                    .extend(flipped_paths);
+            }
+
+            let mut once = self.not_attempted_once.lock().expect("not_attempted_once");
+            let mut aborted = paths.iter().any(|path| self.aborts.contains(path));
             let outcomes = paths
                 .iter()
                 .map(|path| {
-                    if self.fail.contains(path) {
+                    if once.contains(path) || self.not_attempted_always.contains(path) {
+                        aborted = true;
+                        RecycleOutcome::NotAttempted
+                    } else if self.fail.contains(path) {
                         RecycleOutcome::Failed("simulated failure".to_string())
                     } else if self.permanent.contains(path) {
                         RecycleOutcome::PermanentDeleted
@@ -1066,10 +1208,8 @@ mod tests {
                 })
                 .collect();
 
-            Ok(BatchOutcome {
-                aborted: false,
-                outcomes,
-            })
+            once.retain(|path| !paths.contains(path));
+            Ok(BatchOutcome { aborted, outcomes })
         }
 
         fn empty_recycle_bin(&self) -> Result<(), String> {
@@ -1256,6 +1396,284 @@ mod tests {
                 .count(),
             1,
             "a failed path must not be retried"
+        );
+    }
+
+    #[test]
+    fn a_failed_item_does_not_stop_the_walk() {
+        // The fake walk is LIFO: the first directory inserted at the root is
+        // visited last. Insert `second` first so `first` is attempted first.
+        let fs = FakeFs::new()
+            .with_file(r"C:\Temp\second\b.tmp", 3)
+            .with_file(r"C:\Temp\first\a.tmp", 1)
+            .with_file(r"C:\Temp\first\locked.tmp", 2);
+        let mut recycler = FakeRecycler::default();
+        recycler
+            .fail
+            .insert(PathBuf::from(r"C:\Temp\first\locked.tmp"));
+        recycler
+            .aborts
+            .insert(PathBuf::from(r"C:\Temp\first\locked.tmp"));
+        let mut log = FakeLog::default();
+
+        let result = run(
+            &request(&["user_temp"], false),
+            &fs,
+            &recycler,
+            Some(&mut log),
+            &[],
+        )
+        .expect("clean should run");
+
+        assert_eq!(
+            recycler.attempted(),
+            vec![
+                PathBuf::from(r"C:\Temp\first\a.tmp"),
+                PathBuf::from(r"C:\Temp\first\locked.tmp"),
+                PathBuf::from(r"C:\Temp\second\b.tmp"),
+            ],
+            "the failed item must not stop the remaining directories"
+        );
+        assert_eq!(result.moved, 2);
+        assert_eq!(result.failed, 1);
+        assert!(
+            !result.aborted,
+            "a per-item failure must not be reported as a shell abort"
+        );
+        assert!(
+            log.notes
+                .iter()
+                .all(|note| !note.contains("the shell stopped this category")),
+            "a per-item failure must not be noted as an interruption: {:?}",
+            log.notes
+        );
+    }
+
+    #[test]
+    fn an_unattempted_tail_is_retried_and_moved() {
+        let fs = FakeFs::new()
+            .with_file(r"C:\Temp\a.tmp", 1)
+            .with_file(r"C:\Temp\b.tmp", 2)
+            .with_file(r"C:\Temp\c.tmp", 3)
+            .with_file(r"C:\Temp\d.tmp", 4);
+        let mut recycler = FakeRecycler::default();
+        recycler.fail.insert(PathBuf::from(r"C:\Temp\b.tmp"));
+        recycler
+            .not_attempted_once
+            .lock()
+            .expect("not_attempted_once")
+            .extend([
+                PathBuf::from(r"C:\Temp\c.tmp"),
+                PathBuf::from(r"C:\Temp\d.tmp"),
+            ]);
+        let mut log = FakeLog::default();
+
+        let result = run(
+            &request(&["user_temp"], false),
+            &fs,
+            &recycler,
+            Some(&mut log),
+            &[],
+        )
+        .expect("clean should run");
+
+        assert_eq!(
+            recycler.batch_sizes(),
+            vec![4, 2],
+            "the unattempted tail is retried once in a fresh batch"
+        );
+        assert_eq!(result.moved, 3);
+        assert_eq!(result.failed, 1);
+        assert_eq!(result.skipped, 0);
+        assert!(!result.aborted, "a successful retry is not a shell abort");
+
+        let attempted = recycler.attempted();
+        assert_eq!(
+            attempted
+                .iter()
+                .filter(|path| *path == &PathBuf::from(r"C:\Temp\b.tmp"))
+                .count(),
+            1,
+            "a real per-item error is never retried"
+        );
+        assert_eq!(
+            attempted
+                .iter()
+                .filter(|path| *path == &PathBuf::from(r"C:\Temp\c.tmp"))
+                .count(),
+            2,
+            "the retried tail must actually be attempted twice"
+        );
+    }
+
+    #[test]
+    fn the_retry_rechecks_the_tail_and_skips_a_new_directory() {
+        let flipped = Arc::new(Mutex::new(HashSet::new()));
+        let fs = FakeFs::new()
+            .with_file(r"C:\Temp\a.tmp", 1)
+            .with_file(r"C:\Temp\b.tmp", 2)
+            .with_file(r"C:\Temp\c.tmp", 3)
+            .with_file(r"C:\Temp\d.tmp", 4)
+            .with_flipped_dirs(Arc::clone(&flipped));
+        let mut recycler = FakeRecycler::default();
+        recycler.fail.insert(PathBuf::from(r"C:\Temp\b.tmp"));
+        recycler
+            .not_attempted_once
+            .lock()
+            .expect("not_attempted_once")
+            .extend([
+                PathBuf::from(r"C:\Temp\c.tmp"),
+                PathBuf::from(r"C:\Temp\d.tmp"),
+            ]);
+        *recycler
+            .flip_after_first_batch
+            .lock()
+            .expect("flip_after_first_batch") =
+            Some((vec![PathBuf::from(r"C:\Temp\c.tmp")], Arc::clone(&flipped)));
+        let mut log = FakeLog::default();
+
+        let result = run(
+            &request(&["user_temp"], false),
+            &fs,
+            &recycler,
+            Some(&mut log),
+            &[],
+        )
+        .expect("clean should run");
+
+        assert_eq!(
+            recycler.batch_sizes(),
+            vec![4, 1],
+            "the new directory must not be requeued for the retry"
+        );
+        assert_eq!(result.moved, 2, "a and the retried d");
+        assert_eq!(result.failed, 1, "only the real per-item error");
+        assert_eq!(
+            result.skipped, 1,
+            "the rejected tail path is skipped exactly once"
+        );
+        assert!(!result.aborted);
+
+        let attempted = recycler.attempted();
+        assert_eq!(
+            attempted
+                .iter()
+                .filter(|path| *path == &PathBuf::from(r"C:\Temp\c.tmp"))
+                .count(),
+            1,
+            "the new directory only appears in the first batch"
+        );
+        assert_eq!(
+            attempted
+                .iter()
+                .filter(|path| *path == &PathBuf::from(r"C:\Temp\d.tmp"))
+                .count(),
+            2,
+            "the remaining file is retried"
+        );
+        assert!(
+            result.categories[0]
+                .errors
+                .iter()
+                .all(|error| !error.contains("c.tmp")),
+            "a rejected tail path is not a delete failure: {:?}",
+            result.categories[0].errors
+        );
+    }
+
+    #[test]
+    fn a_genuine_abort_with_unattempted_paths_stops_only_its_category() {
+        // `later` is inserted first so the root batch (a, b) is flushed first.
+        let fs = FakeFs::new()
+            .with_file(r"C:\Temp\later\c.tmp", 4)
+            .with_file(r"C:\Temp\a.tmp", 1)
+            .with_file(r"C:\Temp\b.tmp", 2)
+            .with_file(r"C:\Users\tester\AppData\Local\npm-cache\_cacache\index", 3);
+        let mut recycler = FakeRecycler::default();
+        for path in [r"C:\Temp\a.tmp", r"C:\Temp\b.tmp"] {
+            recycler.not_attempted_always.insert(PathBuf::from(path));
+        }
+        let mut log = FakeLog::default();
+
+        let result = run(
+            &request(&["user_temp", "package_caches"], false),
+            &fs,
+            &recycler,
+            Some(&mut log),
+            &[],
+        )
+        .expect("clean should run");
+
+        assert!(
+            result.aborted,
+            "an abort that survives the retry with no real error is genuine"
+        );
+        assert_eq!(result.categories.len(), 2);
+        assert_eq!(result.moved, 1, "only the later category moves a file");
+        assert_eq!(result.failed, 0);
+        assert_eq!(
+            result.skipped, 2,
+            "the unattempted tail is counted honestly as skipped"
+        );
+        assert_eq!(result.categories[0].skipped, 2);
+
+        let attempted = recycler.attempted();
+        assert!(
+            !attempted.contains(&PathBuf::from(r"C:\Temp\later\c.tmp")),
+            "the rest of the aborted category must not be visited"
+        );
+        assert!(
+            attempted.contains(&PathBuf::from(
+                r"C:\Users\tester\AppData\Local\npm-cache\_cacache\index"
+            )),
+            "a later category must still run after a genuine abort"
+        );
+        assert!(
+            log.notes
+                .iter()
+                .any(|note| note.contains("user_temp") && note.contains("stopped this category")),
+            "the interrupted category must be named in a NOTE: {:?}",
+            log.notes
+        );
+        assert!(
+            result.categories[1]
+                .errors
+                .iter()
+                .all(|error| !error.contains("cleaning stopped before this category")),
+            "later categories must not receive the old stop error: {:?}",
+            result.categories[1].errors
+        );
+    }
+
+    #[test]
+    fn missing_cache_roots_are_noted_but_not_counted_as_skipped() {
+        let fs = FakeFs::new().with_file(
+            r"C:\Users\tester\AppData\Local\Google\Chrome\User Data\Default\History",
+            5,
+        );
+        let recycler = FakeRecycler::default();
+        let mut log = FakeLog::default();
+
+        let result = run(
+            &request(&["chrome_cache"], false),
+            &fs,
+            &recycler,
+            Some(&mut log),
+            &[],
+        )
+        .expect("clean should run");
+
+        assert_eq!(
+            result.skipped, 0,
+            "missing optional roots are not skipped files"
+        );
+        assert_eq!(result.categories[0].skipped, 0);
+        assert!(
+            log.notes
+                .iter()
+                .any(|note| note.contains("3 of 3 roots not found")),
+            "missing roots must be noted in the log: {:?}",
+            log.notes
         );
     }
 
@@ -1591,6 +2009,13 @@ mod tests {
             log.lines.len() as u64,
             result.moved + result.failed + result.permanent_deleted,
             "exactly one line per attempted path"
+        );
+        assert!(
+            log.notes
+                .iter()
+                .any(|note| note == "NOTE clean planned 2 files, 3 bytes"),
+            "the log must start with the planned totals: {:?}",
+            log.notes
         );
         assert!(log.flushes >= 1, "the batch must flush the log");
     }

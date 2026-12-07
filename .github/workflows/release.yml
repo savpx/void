@@ -121,6 +121,9 @@ jobs:
             Get-FileHash .\${{ steps.package.outputs.zip_name }} -Algorithm SHA256
             ```
 
+            Code signing policy: https://github.com/savpx/void#code-signing-policy
+            Code signing is pending approval by SignPath Foundation; until then the builds are unsigned and Windows may show a SmartScreen warning.
+
             Source: https://github.com/savpx/void
             License: GPL-3.0-only.
           files: |

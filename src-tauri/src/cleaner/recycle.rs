@@ -32,12 +32,17 @@ pub enum RecycleOutcome {
     /// The shell deleted the file permanently because the Recycle Bin could
     /// not hold it. This is never reported as a move.
     PermanentDeleted,
+    /// A real per-item shell error, with the HRESULT and any system text.
     Failed(String),
+    /// The shell never reported anything for this path, usually because the
+    /// batch was aborted before reaching it. It is safe to retry once.
+    NotAttempted,
 }
 
 /// Result of one batched shell operation. `outcomes` has one entry per input
 /// path, in the same order. `aborted` mirrors `IFileOperation`'s
-/// `GetAnyOperationsAborted`.
+/// `GetAnyOperationsAborted`; the shell sets it for per-item failures too, so
+/// it is not a user-cancel flag by itself.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BatchOutcome {
     pub aborted: bool,
@@ -212,7 +217,7 @@ impl IFileOperationProgressSink_Impl for RecycleSink_Impl {
         let outcome = if hrdelete.is_err() {
             SinkOutcome::Failed(format!(
                 "the shell could not delete the item: {}",
-                hrdelete.message()
+                describe_hresult(hrdelete)
             ))
         } else if psinewlycreated.is_null() {
             SinkOutcome::Permanent
@@ -262,6 +267,22 @@ impl IFileOperationProgressSink_Impl for RecycleSink_Impl {
 
     fn ResumeTimer(&self) -> windows::core::Result<()> {
         Ok(())
+    }
+}
+
+/// Format an HRESULT for a user-facing message.
+///
+/// `HRESULT::message` returns an empty string for codes that have no
+/// `FormatMessageW` text (0x80270027 among them), so the numeric code is
+/// always included and a readable fallback replaces an empty message.
+fn describe_hresult(hrdelete: windows::core::HRESULT) -> String {
+    let code = hrdelete.0 as u32;
+    let message = hrdelete.message();
+    let message = message.trim();
+    if message.is_empty() {
+        format!("0x{code:08X} (no system message is available)")
+    } else {
+        format!("0x{code:08X} ({message})")
     }
 }
 
@@ -353,7 +374,9 @@ struct QueuedPath {
 
 /// The progress sink decides whether a path was recycled or permanently
 /// deleted. A missing path without a recycle record is never reported as
-/// moved. There is deliberately no delete fallback.
+/// moved. Without a sink record and without a shell error the path is
+/// `NotAttempted`, which is distinct from a real per-item failure. There is
+/// deliberately no delete fallback.
 fn verify_outcome(
     queued: QueuedPath,
     perform_error: Option<&str>,
@@ -380,12 +403,13 @@ fn verify_outcome(
             )),
         },
         Some(SinkOutcome::Failed(message)) => RecycleOutcome::Failed(message.clone()),
-        None => RecycleOutcome::Failed(
-            queued
-                .queue_error
-                .or_else(|| perform_error.map(str::to_string))
-                .unwrap_or_else(|| "the shell did not report a delete outcome".to_string()),
-        ),
+        None => match queued
+            .queue_error
+            .or_else(|| perform_error.map(str::to_string))
+        {
+            Some(error) => RecycleOutcome::Failed(error),
+            None => RecycleOutcome::NotAttempted,
+        },
     }
 }
 
@@ -634,12 +658,35 @@ mod tests {
             ),
             "a present psiNewlyCreated must classify as recycled"
         );
+
+        // 0x80270027 has no FormatMessageW text, so the error must still carry
+        // the code and a readable fallback instead of ending after the colon.
+        let locked = 0x8027_0027u32 as i32;
+        unsafe {
+            sink.PostDeleteItem(
+                0,
+                &item,
+                windows::core::HRESULT(locked),
+                None::<&IShellItem>,
+            )
+            .expect("failed callback");
+        }
+        match records.lock().expect("records").get(&path_key(&file)) {
+            Some(SinkOutcome::Failed(message)) => {
+                assert!(message.contains("0x80270027"), "{message}");
+                assert!(
+                    !message.trim_end().ends_with(':'),
+                    "the error must include a readable fallback: {message}"
+                );
+            }
+            other => panic!("expected a failure with the HRESULT code, got {other:?}"),
+        }
     }
 
     #[test]
-    fn an_unresolved_sink_record_is_failed_not_moved() {
-        // The shell may fail to resolve an item after it leaves its path. No
-        // sink record must mean failure, never "moved".
+    fn an_unresolved_sink_record_is_not_attempted_not_moved() {
+        // No sink record and no shell error means the shell never reported an
+        // outcome for this path; it is not a real delete failure.
         let records = HashMap::new();
         let outcome = verify_outcome(
             QueuedPath {
@@ -650,10 +697,7 @@ mod tests {
             &records,
         );
 
-        assert_eq!(
-            outcome,
-            RecycleOutcome::Failed("the shell did not report a delete outcome".to_string())
-        );
+        assert_eq!(outcome, RecycleOutcome::NotAttempted);
     }
 
     /// Local-only check: run with

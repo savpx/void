@@ -45,7 +45,7 @@ Void is deliberately small in scope. It does not clean the registry, does not
 
 | Decision | Value |
 |---|---|
-| Name | Void (release artifacts carry the version, e.g. `void-1.0.0-windows-x64.zip`) |
+| Name | Void (release artifacts carry the version, e.g. `void-1.0.1-windows-x64.zip`) |
 | UI stack | Tauri 2 + Svelte 5 + TypeScript |
 | Core | Rust |
 | Privileges | User-level only, never elevated in v1 |
@@ -117,6 +117,10 @@ Void is deliberately small in scope. It does not clean the registry, does not
   FOF_NOERRORUI`.
 - Only files are moved. Directories that become empty are left in place.
 - Skip locked or in-use files and report them; do not retry in a loop.
+- A per-item failure never stops the walk: the remaining roots and categories
+  are still cleaned. A shell abort retries the unattempted tail once in a fresh
+  batch. If the retry leaves paths unattempted with no real per-item error, the
+  affected category stops; later categories still run.
 - If moving to the Recycle Bin fails, do not fall back to permanent delete.
   Report the failure.
 - If a volume or the Recycle Bin cannot hold a file and the shell deletes it
@@ -143,6 +147,9 @@ Void is deliberately small in scope. It does not clean the registry, does not
 - Format: one line per attempted path with timestamp, category, path, result
   (`OK`, `PERM`, `FAIL`) and error. The permanent Recycle Bin action gets its
   own `NOTE` line.
+- The log starts with a `NOTE` of the planned file and byte totals. It also
+  notes optional roots that were not found and any category stopped by a
+  shell-level abort, naming that category.
 - The file is flushed after every batch.
 - A log is capped at 50 MB or 1,000,000 lines, with a clear truncation note.
 - The log directory is rejected if it is a reparse point.
@@ -270,7 +277,7 @@ struct CleanCategoryResult {
     moved: u64,            // recycled files only
     failed: u64,
     permanent_deleted: u64,
-    skipped: u64,
+    skipped: u64,          // skipped files, plus one per validation-rejected root; missing optional roots are only logged
     bytes_moved: u64,
     permanent: bool,       // true only for recycle_bin
     errors: Vec<String>,
@@ -285,7 +292,7 @@ struct CleanResult {
     bytes_moved: u64,
     log_path: String,
     categories: Vec<CleanCategoryResult>,
-    aborted: bool,         // the shell reported GetAnyOperationsAborted
+    aborted: bool,         // a shell abort left a tail unattempted after one retry; that category stopped early
 }
 ```
 
