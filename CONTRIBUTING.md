@@ -21,7 +21,7 @@ The approved product scope is in [SPEC.md](SPEC.md).
 Install the prerequisites listed in the [README](README.md), then:
 
 ```powershell
-npm install
+npm ci
 npm run tauri dev
 ```
 
