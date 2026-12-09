@@ -368,7 +368,7 @@ struct CleanProgress {
   test-only root override.
 - Destructive flows are tested manually in Windows Sandbox or a VM only.
 - CI on `windows-latest`: `cargo fmt --check`, `cargo clippy -D warnings`,
-  `cargo test`, `npm ci`, `npm run check`, `npm run build`.
+  `cargo test`, `npm ci`, `npm run check`, `npm test`, `npm run build`.
 
 ## 16. Roadmap after v1
 
