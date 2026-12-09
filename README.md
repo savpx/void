@@ -118,7 +118,11 @@ No. Void has no telemetry and makes no network calls at runtime.
 
 **Where are the logs?**
 
-A real clean writes one log per run to `%LOCALAPPDATA%\Void\logs`; the newest ten are kept. Dry runs create no log. A Recycle Bin probe slower than 5 s appends a NOTE to `scan.log` in the same directory.
+A real clean writes one log per run to `%LOCALAPPDATA%\Void\logs`; logs older than the retention setting (30 days by default) are recycled. Dry runs create no log. A Recycle Bin probe slower than 5 s appends a NOTE to `scan.log` in the same directory.
+
+**How do I change the dry-run default or log retention?**
+
+Version 1.1 adds a settings screen for these; they are stored in `%LOCALAPPDATA%\Void\settings.json`. The published 1.0.3 release does not include the screen.
 
 <p align="center">
   <picture>

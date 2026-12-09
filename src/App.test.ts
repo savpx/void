@@ -1,7 +1,12 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/svelte";
 import App from "./App.svelte";
-import type { CategoryInfo, ScanItem, ScanResult } from "./lib/types";
+import {
+  DEFAULT_SETTINGS,
+  type CategoryInfo,
+  type ScanItem,
+  type ScanResult,
+} from "./lib/types";
 
 type EventHandler = (event: { payload: unknown }) => void;
 
@@ -117,7 +122,29 @@ function binSize(): string {
   return label?.querySelector(".size")?.textContent?.trim() ?? "";
 }
 
+function settingsDialog(): HTMLDialogElement | null {
+  return document.querySelector(
+    'dialog[aria-labelledby="settings-dialog-title"]',
+  );
+}
+
 describe("App scan timeout", () => {
+  beforeAll(() => {
+    // jsdom has no modal dialog implementation.
+    Object.defineProperty(HTMLDialogElement.prototype, "showModal", {
+      configurable: true,
+      value: function (this: HTMLDialogElement) {
+        this.setAttribute("open", "");
+      },
+    });
+    Object.defineProperty(HTMLDialogElement.prototype, "close", {
+      configurable: true,
+      value: function (this: HTMLDialogElement) {
+        this.removeAttribute("open");
+      },
+    });
+  });
+
   beforeEach(() => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     invoke.mockImplementation(async (command: string) => {
@@ -174,5 +201,59 @@ describe("App scan timeout", () => {
 
     expect(binCheckbox()?.closest("label")?.textContent).toContain("not measured");
     expect(binSize()).toBe("—");
+  });
+
+  it("starts the results dry-run switch from the saved default", async () => {
+    invoke.mockImplementation(async (command: string) => {
+      switch (command) {
+        case "categories":
+          return categories;
+        case "get_settings":
+          return { ...DEFAULT_SETTINGS, dry_run_default: true };
+        case "scan":
+          return scanResult();
+        case "scan_bin_timeout":
+          return undefined;
+        default:
+          throw new Error(`unexpected command: ${command}`);
+      }
+    });
+
+    render(App);
+    await until(() =>
+      invoke.mock.calls.some(([command]) => command === "get_settings"),
+    );
+    await flush();
+
+    await fireEvent.click(
+      screen.getByRole("button", { name: "Scan for reclaimable space" }),
+    );
+    await until(
+      () => screen.queryByRole("checkbox", { name: "DRY RUN" }) !== null,
+    );
+
+    const dryRun = screen.getByRole("checkbox", {
+      name: "DRY RUN",
+    }) as HTMLInputElement;
+    expect(dryRun.checked).toBe(true);
+  });
+
+  it("opens the settings dialog from the idle footer and the results header", async () => {
+    render(App);
+    await until(() => screen.queryByText("3 LOCATIONS") !== null);
+
+    await fireEvent.click(screen.getByRole("button", { name: "SETTINGS" }));
+    await until(() => settingsDialog()?.open === true);
+
+    await fireEvent.click(screen.getByRole("button", { name: "CLOSE" }));
+    await until(() => settingsDialog()?.open !== true);
+
+    await fireEvent.click(
+      screen.getByRole("button", { name: "Scan for reclaimable space" }),
+    );
+    await until(() => binCheckbox() !== null);
+
+    await fireEvent.click(screen.getByRole("button", { name: "SETTINGS" }));
+    await until(() => settingsDialog()?.open === true);
   });
 });

@@ -36,6 +36,7 @@
     onToggleDryRun: () => void;
     onConfirmClean: () => void;
     onBackToResults: () => void;
+    onOpenSettings: () => void;
   }
 
   let {
@@ -62,6 +63,7 @@
     onToggleDryRun,
     onConfirmClean,
     onBackToResults,
+    onOpenSettings,
   }: Props = $props();
 
   interface Row {
@@ -623,6 +625,9 @@
       {:else if phase === "scanning" || phase === "cleaning"}
         <span class="state">{headerState}</span>
       {/if}
+      <button class="settings" type="button" onclick={onOpenSettings}>
+        SETTINGS
+      </button>
     </div>
   </header>
 
@@ -999,6 +1004,30 @@
   }
 
   .dry-switch:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 3px;
+  }
+
+  .settings {
+    margin-left: 16px;
+    padding: 0;
+    font: inherit;
+    font-size: 11px;
+    line-height: 14px;
+    letter-spacing: 0.08em;
+    color: var(--ink-55);
+    background: transparent;
+    border: 0;
+    text-transform: uppercase;
+    white-space: nowrap;
+    cursor: pointer;
+  }
+
+  .settings:hover {
+    color: var(--ink-80);
+  }
+
+  .settings:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 3px;
   }

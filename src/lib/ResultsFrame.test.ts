@@ -111,6 +111,7 @@ function props(overrides: Partial<Props> = {}): Props {
     onToggleDryRun: () => {},
     onConfirmClean: () => {},
     onBackToResults: () => {},
+    onOpenSettings: () => {},
     ...overrides,
   };
 }

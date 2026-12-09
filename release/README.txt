@@ -32,7 +32,8 @@ A real clean writes one log per run to:
 
   %LOCALAPPDATA%\Void\logs
 
-Dry runs do not create a log. Void keeps the newest ten logs.
+Dry runs do not create a log. Void recycles logs older than the retention
+setting (30 days by default) to the Recycle Bin.
 
 Checksum
 --------
