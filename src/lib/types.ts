@@ -6,6 +6,23 @@
  */
 export const DEFAULT_CATEGORY_COUNT = 10;
 
+/** Matches `Settings` in `src-tauri/src/settings.rs`. */
+export interface Settings {
+  version: number;
+  dry_run_default: boolean;
+  log_retention_days: number;
+  language: "en";
+  corrupt_recovered: boolean;
+}
+
+export const DEFAULT_SETTINGS: Settings = {
+  version: 1,
+  dry_run_default: false,
+  log_retention_days: 30,
+  language: "en",
+  corrupt_recovered: false,
+};
+
 export type Risk = "safe" | "caution";
 
 export interface CategoryInfo {

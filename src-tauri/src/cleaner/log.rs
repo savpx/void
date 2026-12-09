@@ -1,9 +1,10 @@
 //! Append-only clean logs.
 //!
 //! One file per real clean in `%LOCALAPPDATA%\Void\logs`, one line per
-//! attempted path. Dry runs never create a log. Retention keeps the newest
-//! ten files by name; the caller recycles older logs so the cleaner itself
-//! never permanently deletes anything.
+//! attempted path. Dry runs never create a log. Retention keeps clean logs
+//! whose UTC filename date is not older than the configured number of days;
+//! the caller recycles older logs so the cleaner itself never permanently
+//! deletes anything.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, ErrorKind, Write};
@@ -12,9 +13,6 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::scanner::fsops::FILE_ATTRIBUTE_REPARSE_POINT;
-
-/// How many clean logs stay on disk.
-pub(crate) const KEEP_LOGS: usize = 10;
 
 /// Hard caps for one log file. Reaching either writes a truncation note.
 const MAX_LOG_BYTES: usize = 50 * 1024 * 1024;
@@ -194,16 +192,32 @@ fn is_reparse_attributes(attributes: u32) -> bool {
     attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 
-/// Clean logs older than the newest `keep`, ordered oldest first. The caller
-/// creates the new log first so it is included in the count.
-pub(crate) fn stale_logs(directory: &Path, keep: usize) -> io::Result<Vec<PathBuf>> {
+/// Clean logs whose UTC filename date is older than `retention_days`,
+/// ordered oldest first. `scan.log`, unrelated files and reparse points are
+/// never returned.
+pub(crate) fn stale_logs(directory: &Path, retention_days: u32) -> io::Result<Vec<PathBuf>> {
+    stale_logs_at(directory, retention_days, SystemTime::now())
+}
+
+fn stale_logs_at(
+    directory: &Path,
+    retention_days: u32,
+    now: SystemTime,
+) -> io::Result<Vec<PathBuf>> {
     let entries = match std::fs::read_dir(directory) {
         Ok(entries) => entries,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error),
     };
 
-    let mut logs: Vec<(String, PathBuf)> = Vec::new();
+    let seconds = now
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    let today = i64::try_from(seconds / 86_400).unwrap_or(0);
+    let retention_days = i64::from(retention_days);
+
+    let mut logs: Vec<(i64, PathBuf)> = Vec::new();
     for entry in entries {
         let entry = entry?;
         let file_type = entry.file_type()?;
@@ -211,33 +225,53 @@ pub(crate) fn stale_logs(directory: &Path, keep: usize) -> io::Result<Vec<PathBu
             continue;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
-        if is_clean_log(&name) {
-            logs.push((name, entry.path()));
+        if !is_clean_log(&name) {
+            continue;
+        }
+        let Some(day) = log_day(&name) else {
+            continue;
+        };
+        if today - day > retention_days {
+            logs.push((day, entry.path()));
         }
     }
 
-    logs.sort_by_key(|left| log_sort_key(&left.0));
-    if logs.len() <= keep {
-        return Ok(Vec::new());
-    }
-
-    let stale = logs.len() - keep;
-    Ok(logs.into_iter().take(stale).map(|(_, path)| path).collect())
+    logs.sort_by(|(left_day, left_path), (right_day, right_path)| {
+        left_day
+            .cmp(right_day)
+            .then_with(|| left_path.cmp(right_path))
+    });
+    Ok(logs.into_iter().map(|(_, path)| path).collect())
 }
 
-/// Sort by base timestamp first, then by the collision suffix number, so a
-/// `-1` log of the same second still counts as newer than the base file.
-fn log_sort_key(name: &str) -> (String, u32) {
+/// Days since the Unix epoch encoded by the leading `YYYYMMDD` of a clean log
+/// name. Returns `None` for a date that is not a real calendar day.
+fn log_day(name: &str) -> Option<i64> {
     let stem = name
         .strip_prefix(LOG_PREFIX)
-        .and_then(|name| name.strip_suffix(LOG_SUFFIX))
-        .unwrap_or(name);
+        .and_then(|name| name.strip_suffix(LOG_SUFFIX))?;
+    let date = stem.get(..8)?;
+    let year: i64 = date.get(..4)?.parse().ok()?;
+    let month: u32 = date.get(4..6)?.parse().ok()?;
+    let day: u32 = date.get(6..8)?.parse().ok()?;
 
-    if stem.len() > 15 && stem.as_bytes()[15] == b'-' {
-        (stem[..15].to_string(), stem[16..].parse().unwrap_or(0))
-    } else {
-        (stem.to_string(), 0)
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
     }
+    let days = days_from_civil(year, month, day);
+    // Reject nonsense such as 20260231 by converting back.
+    (civil_from_days(days) == (year, u64::from(month), u64::from(day))).then_some(days)
+}
+
+/// Inverse of [`civil_from_days`] for the same non-negative day range.
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let month_prime = (i64::from(month) + 9) % 12;
+    let day_of_year = (153 * month_prime + 2) / 5 + i64::from(day) - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
 }
 
 fn is_clean_log(name: &str) -> bool {
@@ -445,16 +479,44 @@ mod tests {
     }
 
     #[test]
-    fn retention_keeps_the_newest_ten_clean_logs() {
+    fn days_from_civil_round_trips_known_dates() {
+        for (date, days) in [
+            ("19700101", 0),
+            ("20260101", 20_454),
+            ("20260201", 20_485),
+            ("20240229", 19_782),
+        ] {
+            let year: i64 = date[..4].parse().expect("year");
+            let month: u32 = date[4..6].parse().expect("month");
+            let day: u32 = date[6..8].parse().expect("day");
+            assert_eq!(days_from_civil(year, month, day), days, "{date}");
+            assert_eq!(
+                civil_from_days(days),
+                (year, u64::from(month), u64::from(day)),
+                "{date}"
+            );
+        }
+    }
+
+    #[test]
+    fn retention_deletes_only_clean_logs_older_than_the_configured_days() {
         let fixture = TempFixture::new("log-retention");
         let directory = fixture.path();
-        for index in 0..12 {
-            let name = format!("clean-20260101-{:06}.log", index);
+        for name in [
+            "clean-20251201-120000.log",
+            "clean-20260101-000000.log",
+            "clean-20260101-000000-1.log",
+            "clean-20260102-000000.log",
+            "clean-20260131-235959.log",
+        ] {
             std::fs::write(directory.join(name), b"x").expect("write log fixture");
         }
         std::fs::write(directory.join("notes.txt"), b"x").expect("write unrelated file");
+        std::fs::write(directory.join("scan.log"), b"x").expect("write scan log");
 
-        let stale = stale_logs(directory, KEEP_LOGS).expect("list stale logs");
+        // 2026-02-01T00:00:00Z, so 30 days covers 2026-01-02 and newer.
+        let now = UNIX_EPOCH + Duration::from_secs(1_769_904_000);
+        let stale = stale_logs_at(directory, 30, now).expect("list stale logs");
         let names: Vec<String> = stale
             .iter()
             .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
@@ -463,9 +525,42 @@ mod tests {
         assert_eq!(
             names,
             vec![
+                "clean-20251201-120000.log".to_string(),
+                "clean-20260101-000000-1.log".to_string(),
                 "clean-20260101-000000.log".to_string(),
-                "clean-20260101-000001.log".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn retention_keeps_recent_and_unrelated_files() {
+        let fixture = TempFixture::new("log-retention-keeps");
+        let directory = fixture.path();
+        std::fs::write(directory.join("clean-20260131-235959.log"), b"x").expect("recent log");
+        std::fs::write(directory.join("clean-20260102-000000.log"), b"x").expect("boundary log");
+        std::fs::write(directory.join("notes.txt"), b"x").expect("unrelated file");
+        std::fs::write(directory.join("scan.log"), b"x").expect("scan log");
+        std::fs::write(directory.join("clean-not-a-date.log"), b"x").expect("malformed name");
+
+        let now = UNIX_EPOCH + Duration::from_secs(1_769_904_000);
+        let stale = stale_logs_at(directory, 30, now).expect("list stale logs");
+
+        assert!(stale.is_empty(), "{stale:?}");
+    }
+
+    #[test]
+    fn retention_leaves_a_clean_log_with_an_impossible_date_alone() {
+        let fixture = TempFixture::new("log-retention-impossible-date");
+        let directory = fixture.path();
+        let path = directory.join("clean-20260231-120000.log");
+        std::fs::write(&path, b"x").expect("write impossible-date log");
+
+        // 2026-06-01: a naive parser would treat 2026-02-31 as March and
+        // recycle this file, so this proves the date is validated.
+        let now = UNIX_EPOCH + Duration::from_secs(1_780_272_000);
+        let stale = stale_logs_at(directory, 30, now).expect("list stale logs");
+
+        assert!(stale.is_empty(), "{stale:?}");
+        assert!(path.exists(), "the malformed log must be left in place");
     }
 }

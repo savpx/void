@@ -163,16 +163,28 @@ Void is deliberately small in scope. It does not clean the registry, does not
 - The file is flushed after every batch.
 - A log is capped at 50 MB or 1,000,000 lines, with a clear truncation note.
 - The log directory is rejected if it is a reparse point.
-- Keep the last 10 runs; older logs are moved to the Recycle Bin. The shell may
-  delete an old log permanently if the bin cannot hold it; the app never calls a
+- Clean logs older than the configured retention (default 30 days, 1 to 365)
+  are moved to the Recycle Bin, using the UTC date in the file name. `scan.log`,
+  unrelated files and reparse points are never touched. The shell may delete an
+  old log permanently if the bin cannot hold it; the app never calls a
   permanent-delete API for logs itself.
 - The log path is shown in the result summary so users can attach it to a bug
   report.
 
 ### FR-6 Settings
 
-- v1 settings are minimal: dry-run default and log retention.
-- Stored in `%LOCALAPPDATA%\Void\settings.json`.
+- Schema version 1, stored in `%LOCALAPPDATA%\Void\settings.json`:
+  `{"version":1,"dry_run_default":false,"log_retention_days":30,"language":"en","corrupt_recovered":false}`.
+- `dry_run_default` sets the initial state of the dry-run switch on the main
+  window.
+- `log_retention_days` accepts 1 to 365 and drives clean-log retention.
+- `language` accepts only `en` in this version. The screen shows the current
+  value as read-only English and notes that Russian arrives in v1.2.
+- Saves are atomic: the JSON is written to a temporary file in the same
+  directory, flushed, then renamed over `settings.json`.
+- A missing file uses defaults without writing. A corrupt or invalid file is
+  replaced with defaults carrying `corrupt_recovered: true`; the settings
+  screen shows a one-time notice and the next save clears the flag.
 - No other configuration in v1.
 
 ## 9. Cleaning categories for v1

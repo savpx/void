@@ -8,7 +8,7 @@ use std::time::{Instant, SystemTime};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 
-use crate::cleaner::log::{CleanLog, KEEP_LOGS, LogSink, note_scan, stale_logs};
+use crate::cleaner::log::{CleanLog, LogSink, note_scan, stale_logs};
 use crate::cleaner::plan::{CleanProgress, CleanRequest, CleanResult, run_clean, validate_request};
 use crate::cleaner::recycle::{Recycler, WindowsRecycler};
 use crate::cleaner::validate::{RealPathGuard, RealRootGate};
@@ -16,6 +16,7 @@ use crate::scanner::{
     CATEGORIES, CategoryDef, KnownFolders, PROGRESS_INTERVAL, RealFs, RecycleBinProbe, Risk,
     ScanResult, scan_all_with_bin,
 };
+use crate::settings::{self, Settings};
 
 /// Serialized category metadata exposed to the frontend.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -46,6 +47,37 @@ impl From<&CategoryDef> for CategoryInfo {
 #[tauri::command]
 pub fn categories() -> Vec<CategoryInfo> {
     CATEGORIES.iter().map(CategoryInfo::from).collect()
+}
+
+/// `%LOCALAPPDATA%\Void`, which holds the settings file and the logs. The
+/// installer uses the same directory for the executable.
+fn app_data_dir() -> Option<PathBuf> {
+    KnownFolders::resolve()
+        .local_app_data
+        .map(|base| base.join("Void"))
+}
+
+/// Read the user settings. A missing or unreadable file falls back to defaults
+/// inside `settings::load`, so this never fails.
+#[tauri::command]
+pub fn get_settings() -> Settings {
+    match app_data_dir() {
+        Some(directory) => settings::load(&directory),
+        None => Settings::default(),
+    }
+}
+
+/// Validate and atomically replace `%LOCALAPPDATA%\Void\settings.json`.
+#[tauri::command]
+pub fn save_settings(settings: Settings) -> Result<(), String> {
+    let directory = app_data_dir()
+        .ok_or_else(|| "cannot resolve %LOCALAPPDATA% for the settings file".to_string())?;
+    settings::save(&directory, &settings).map_err(|error| {
+        format!(
+            "could not save settings to {}: {error}",
+            directory.join("settings.json").display()
+        )
+    })
 }
 
 const IDLE: u8 = 0;
@@ -224,6 +256,12 @@ fn run_clean_blocking(app: &AppHandle, request: &CleanRequest) -> Result<CleanRe
     let path_guard = RealPathGuard;
     let recycler = WindowsRecycler;
 
+    let retention_days = known
+        .local_app_data
+        .as_ref()
+        .map(|base| settings::load(&base.join("Void")).log_retention_days)
+        .unwrap_or_else(|| Settings::default().log_retention_days);
+
     let log_directory = if request.dry_run {
         None
     } else {
@@ -248,7 +286,7 @@ fn run_clean_blocking(app: &AppHandle, request: &CleanRequest) -> Result<CleanRe
 
             // Retention is best effort and recycles old logs, so the cleaner
             // never permanently deletes even its own files.
-            match stale_logs(directory, KEEP_LOGS) {
+            match stale_logs(directory, retention_days) {
                 Ok(stale) if !stale.is_empty() => {
                     let _ = recycler.recycle_batch(&stale);
                 }

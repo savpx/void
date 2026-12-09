@@ -4,7 +4,13 @@
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
   import { version } from "../package.json";
   import ResultsFrame from "./lib/ResultsFrame.svelte";
-  import { DEFAULT_CATEGORY_COUNT } from "./lib/types";
+  import SettingsDialog from "./lib/SettingsDialog.svelte";
+  import {
+    DEFAULT_CATEGORY_COUNT,
+    DEFAULT_SETTINGS,
+    type Settings,
+  } from "./lib/types";
+  import { loadSettings, saveSettings } from "./lib/settings";
   import type {
     CategoryInfo,
     CleanProgress,
@@ -33,9 +39,13 @@
   let pendingBinUpdate = $state<RecycleBinUpdate | null>(null);
   let binTimer: ReturnType<typeof setTimeout> | undefined;
   let dryRun = $state(false);
+  let dryRunTouched = $state(false);
   let cleanResult = $state<CleanResult | null>(null);
   let cleanProgress = $state<CleanProgress | null>(null);
   let cleanError = $state("");
+  let settings = $state<Settings>({ ...DEFAULT_SETTINGS });
+  let settingsOpen = $state(false);
+  let settingsError = $state("");
 
   let locationCount = $derived(categories.length || DEFAULT_CATEGORY_COUNT);
   let currentCategory = $derived(
@@ -180,6 +190,35 @@
     return String(error);
   }
 
+  function openSettings() {
+    settingsError = "";
+    settingsOpen = true;
+  }
+
+  async function saveUserSettings(next: Settings) {
+    settingsError = "";
+    try {
+      await saveSettings(next);
+      settings = next;
+      if (!dryRunTouched) {
+        dryRun = next.dry_run_default;
+      }
+      settingsOpen = false;
+    } catch (error) {
+      settingsError = describeError(error);
+      throw error;
+    }
+  }
+
+  async function recoverCorruptSettings(next: Settings) {
+    try {
+      await saveSettings(next);
+      settings = next;
+    } catch (error) {
+      settingsError = describeError(error);
+    }
+  }
+
   function toggleRow(id: string) {
     if (phase !== "results") {
       return;
@@ -259,6 +298,12 @@
   function onKeyDown(event: KeyboardEvent) {
     document.documentElement.classList.add("kb");
 
+    // A modal dialog owns Escape and Enter while it is open. Without this,
+    // closing the settings dialog during a scan would also cancel the scan.
+    if (document.querySelector("dialog[open]")) {
+      return;
+    }
+
     if (event.key === "Escape" && phase === "scanning") {
       event.preventDefault();
       void cancelScan();
@@ -283,6 +328,17 @@
   onMount(() => {
     button?.focus();
     void loadCategories();
+    void loadSettings()
+      .then((loaded) => {
+        settings = loaded;
+        // A switch the user already touched is their explicit choice.
+        if (!dryRunTouched) {
+          dryRun = loaded.dry_run_default;
+        }
+      })
+      .catch(() => {
+        // Defaults stay visible; a failed read never blocks the app.
+      });
 
     let disposed = false;
     let unlistenScan: UnlistenFn | undefined;
@@ -380,7 +436,14 @@
       </button>
     </div>
 
-    <p class="footer"><span class="key">ENTER</span> <span class="act">SCAN</span></p>
+    <div class="footer">
+      <p class="hint">
+        <span class="key">ENTER</span> <span class="act">SCAN</span>
+      </p>
+      <button class="settings" type="button" onclick={openSettings}>
+        SETTINGS
+      </button>
+    </div>
   </main>
 {:else}
   <ResultsFrame
@@ -407,12 +470,29 @@
     onToggleDryRun={() => {
       if (phase === "results") {
         dryRun = !dryRun;
+        dryRunTouched = true;
       }
     }}
     onConfirmClean={() => void confirmClean()}
     onBackToResults={backToResults}
+    onOpenSettings={openSettings}
   />
 {/if}
+
+<SettingsDialog
+  open={settingsOpen}
+  {settings}
+  error={settingsError}
+  onSave={saveUserSettings}
+  onRecover={recoverCorruptSettings}
+  onClose={() => {
+    settingsOpen = false;
+    settingsError = "";
+  }}
+  onClosed={() => {
+    settingsOpen = false;
+  }}
+/>
 
 <style>
   .stage {
@@ -542,13 +622,44 @@
   .footer {
     position: absolute;
     left: var(--inset);
+    right: var(--inset);
     bottom: var(--inset);
     margin: 0;
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 16px;
     font-size: 11px;
     line-height: 14px;
     letter-spacing: 0.08em;
     text-transform: uppercase;
     white-space: nowrap;
+  }
+
+  .footer .hint {
+    margin: 0;
+    letter-spacing: inherit;
+  }
+
+  .settings {
+    padding: 0;
+    font: inherit;
+    font-size: 11px;
+    line-height: 14px;
+    letter-spacing: 0.08em;
+    color: var(--ink-55);
+    background: transparent;
+    border: 0;
+    cursor: pointer;
+  }
+
+  .settings:hover {
+    color: var(--ink-80);
+  }
+
+  .settings:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 3px;
   }
 
   .footer .key {
