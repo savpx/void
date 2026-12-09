@@ -31,6 +31,7 @@ Run the checks that CI runs:
 
 ```powershell
 npm run check
+npm test
 npm run build
 cargo fmt --check        # run inside src-tauri
 cargo clippy --all-targets -- -D warnings
