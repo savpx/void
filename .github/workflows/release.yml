@@ -13,13 +13,14 @@ env:
 
 jobs:
   build:
-    name: Build portable release
+    name: Build release artifacts
     runs-on: windows-latest
     permissions:
       contents: read
 
     outputs:
       zip_name: ${{ steps.package.outputs.zip_name }}
+      setup_name: ${{ steps.package.outputs.setup_name }}
 
     steps:
       - name: Check out repository
@@ -80,10 +81,10 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
-      - name: Build portable executable
-        run: npm run tauri build -- --no-bundle -- --locked
+      - name: Build installer and portable executable
+        run: npx tauri build --bundles nsis -- --locked
 
-      - name: Build portable archive
+      - name: Build release artifacts
         id: package
         shell: pwsh
         env:
@@ -92,7 +93,16 @@ jobs:
           $ErrorActionPreference = "Stop"
           $version = $env:RELEASE_VERSION
           $zipName = "void-$version-windows-x64.zip"
+          $setupName = "void-$version-windows-x64-setup.exe"
           Add-Content -Path $env:GITHUB_OUTPUT -Value "zip_name=$zipName"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "setup_name=$setupName"
+
+          $setups = @(Get-ChildItem "src-tauri/target/release/bundle/nsis/*-setup.exe")
+          if ($setups.Count -ne 1) {
+            throw "Expected exactly one NSIS setup executable, found $($setups.Count)."
+          }
+          Copy-Item $setups[0].FullName $setupName
+
           $staging = Join-Path $env:RUNNER_TEMP "void-release"
           if (Test-Path $staging) { Remove-Item $staging -Recurse -Force }
           New-Item -ItemType Directory -Path $staging -Force | Out-Null
@@ -117,7 +127,8 @@ jobs:
 
           Compress-Archive -Path (Join-Path $staging "*") -DestinationPath $zipName -CompressionLevel Optimal
           $zipHash = (Get-FileHash $zipName -Algorithm SHA256).Hash.ToLowerInvariant()
-          Set-Content -Path "SHA256SUMS" -Value "$zipHash  $zipName" -Encoding ascii
+          $setupHash = (Get-FileHash $setupName -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -Path "SHA256SUMS" -Value @("$zipHash  $zipName", "$setupHash  $setupName") -Encoding ascii
 
       - name: Upload release artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -125,6 +136,7 @@ jobs:
           name: void-release
           path: |
             ${{ steps.package.outputs.zip_name }}
+            ${{ steps.package.outputs.setup_name }}
             SHA256SUMS
           if-no-files-found: error
 
@@ -148,6 +160,7 @@ jobs:
         with:
           subject-path: |
             ${{ needs.build.outputs.zip_name }}
+            ${{ needs.build.outputs.setup_name }}
             SHA256SUMS
 
       - name: Create GitHub release
@@ -157,17 +170,26 @@ jobs:
           draft: false
           fail_on_unmatched_files: true
           body: |
-            Portable Windows x64 build of Void.
+            Windows x64 builds of Void, as a per-user installer and as a portable zip.
 
-            Download `${{ needs.build.outputs.zip_name }}`, extract it,
+            **Installer:** download `${{ needs.build.outputs.setup_name }}` and run it.
+            It installs for the current user only under `%LOCALAPPDATA%\Void`, so it
+            needs no administrator rights and shows no UAC prompt. It adds a Start
+            Menu shortcut and an uninstaller, and running a newer setup upgrades the
+            existing installation in place. Logs in `%LOCALAPPDATA%\Void\logs` and
+            `settings.json` stay put on upgrade and after a normal uninstall; the
+            uninstaller removes them only if you tick "Delete app data".
+
+            **Portable:** download `${{ needs.build.outputs.zip_name }}`, extract it,
             and run `Void.exe`. No installer or administrator rights are needed.
 
-            Windows SmartScreen may warn because this build is not code-signed.
+            Both builds are unsigned, so Windows SmartScreen may warn on first launch.
             If you trust the download, click **More info -> Run anyway**.
 
-            Verify the download against `SHA256SUMS`:
+            Verify the downloads against `SHA256SUMS`:
 
             ```powershell
+            Get-FileHash .\${{ needs.build.outputs.setup_name }} -Algorithm SHA256
             Get-FileHash .\${{ needs.build.outputs.zip_name }} -Algorithm SHA256
             ```
 
@@ -178,4 +200,5 @@ jobs:
             License: GPL-3.0-only.
           files: |
             ${{ needs.build.outputs.zip_name }}
+            ${{ needs.build.outputs.setup_name }}
             SHA256SUMS

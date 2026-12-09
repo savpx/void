@@ -53,17 +53,29 @@
 
 ## Install
 
+Void ships as a per-user installer and as a portable zip, both 64-bit Windows builds.
+
+### Installer (v1.1 and newer)
+
+1. Download `void-<version>-windows-x64-setup.exe` from the [latest release](https://github.com/savpx/void/releases/latest).
+2. Run it. It installs under `%LOCALAPPDATA%\Void` for the current user only, so there is no administrator prompt and no UAC.
+3. Start Void from the Start Menu.
+
+The installer creates a Start Menu shortcut and an uninstaller, which you can reach from Windows Settings -> Apps. Running a newer setup upgrades the existing installation in place. Logs in `%LOCALAPPDATA%\Void\logs` and `settings.json` are kept on upgrade and after a normal uninstall; the uninstaller deletes them only if you tick **Delete app data**.
+
+### Portable zip
+
 1. Download `void-<version>-windows-x64.zip` from the [latest release](https://github.com/savpx/void/releases/latest).
 2. Extract the zip anywhere you can write to.
 3. Run `Void.exe`.
 
-> **Windows SmartScreen:** the build is unsigned, so Windows may show "Windows protected your PC". Click **More info** -> **Run anyway**. The source is public and each release ships SHA-256 checksums.
+> **Windows SmartScreen:** both the installer and the portable build are unsigned, so Windows may show "Windows protected your PC". Click **More info** -> **Run anyway**. The source is public and each release ships SHA-256 checksums for both files.
 
 ![Windows SmartScreen: click More info, then Run anyway](docs/screenshots/smartscreen-howto.png)
 
 Windows shows this in the system language; pick More info, then Run anyway.
 
-v1.0 is a portable build: no installer, no auto-update, no elevated or system-wide cleaning, and English UI only.
+There is no auto-update yet: download a newer release and either run its setup or replace the portable `Void.exe`. No elevated or system-wide cleaning, and English UI only.
 
 <p align="center">
   <picture>

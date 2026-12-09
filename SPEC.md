@@ -39,7 +39,7 @@ Void is deliberately small in scope. It does not clean the registry, does not
 
 - Windows 10 1809+ and Windows 11, x64.
 - WebView2 Evergreen runtime (preinstalled on supported systems).
-- Portable binary, no installer in v1.
+- Portable binary, plus a per-user NSIS installer from v1.1.
 
 ## 5. Approved product decisions
 
@@ -347,11 +347,13 @@ struct CleanProgress {
   exact build, and GitHub build provenance.
 - v1.1: NSIS per-user installer, no administrator rights and no UAC, installs
   under `%LOCALAPPDATA%\Void`, adds a Start Menu shortcut and an uninstaller,
-  and upgrades in place, removing files from the previous version. It also
+  and upgrades in place, replacing files from the previous version. It also
   creates or removes the per-user autostart entry when that setting changes.
-- User settings and logs live in `%LOCALAPPDATA%\Void`, outside the install
-  directory, so upgrades and uninstalls do not touch them. The uninstaller asks
-  whether to keep or delete them.
+- `%LOCALAPPDATA%\Void` is both the install directory and the data directory:
+  `settings.json` and `logs\` live there. Upgrades and a normal uninstall leave
+  them untouched. The uninstaller removes `logs\`, `settings.json` and the
+  directory itself only when the user ticks "delete app data", and deletes
+  nothing else in that folder.
 - v1.2: auto-update through `tauri-plugin-updater`. Update artifacts are signed
   with a minisign key; the private key lives only in CI secrets and never in the
   repository; the app rejects unsigned or invalid updates.
