@@ -46,6 +46,13 @@
   let settings = $state<Settings>({ ...DEFAULT_SETTINGS });
   let settingsOpen = $state(false);
   let settingsError = $state("");
+  /** True once `get_settings` resolved or failed; defaults count as loaded. */
+  let settingsReady = $state(false);
+  /**
+   * Bumped by every save, so a settings read that started earlier cannot
+   * overwrite what the user just saved.
+   */
+  let settingsGeneration = 0;
 
   let locationCount = $derived(categories.length || DEFAULT_CATEGORY_COUNT);
   let currentCategory = $derived(
@@ -199,23 +206,18 @@
     settingsError = "";
     try {
       await saveSettings(next);
+      // Any settings read that started before this save is now stale.
+      settingsGeneration += 1;
       settings = next;
-      if (!dryRunTouched) {
+      // A save must never relabel a run that already started, finished or is
+      // running; idle and the results screen both seed the next run.
+      if (!dryRunTouched && (phase === "idle" || phase === "results")) {
         dryRun = next.dry_run_default;
       }
       settingsOpen = false;
     } catch (error) {
       settingsError = describeError(error);
       throw error;
-    }
-  }
-
-  async function recoverCorruptSettings(next: Settings) {
-    try {
-      await saveSettings(next);
-      settings = next;
-    } catch (error) {
-      settingsError = describeError(error);
     }
   }
 
@@ -328,16 +330,27 @@
   onMount(() => {
     button?.focus();
     void loadCategories();
+    const loadGeneration = settingsGeneration;
     void loadSettings()
       .then((loaded) => {
+        // The dialog may open now even if the read is stale: the save that
+        // superseded it already supplied the values below.
+        settingsReady = true;
+        // A save that finished first wins over this older read.
+        if (settingsGeneration !== loadGeneration) {
+          return;
+        }
         settings = loaded;
-        // A switch the user already touched is their explicit choice.
-        if (!dryRunTouched) {
+        // A switch the user already touched is their explicit choice, and a
+        // read that arrives after a run started must not relabel it.
+        if (!dryRunTouched && (phase === "idle" || phase === "results")) {
           dryRun = loaded.dry_run_default;
         }
       })
       .catch(() => {
-        // Defaults stay visible; a failed read never blocks the app.
+        // Defaults stay visible and seed the dialog; a failed read never
+        // blocks the app.
+        settingsReady = true;
       });
 
     let disposed = false;
@@ -440,7 +453,12 @@
       <p class="hint">
         <span class="key">ENTER</span> <span class="act">SCAN</span>
       </p>
-      <button class="settings" type="button" onclick={openSettings}>
+      <button
+        class="settings"
+        type="button"
+        disabled={!settingsReady}
+        onclick={openSettings}
+      >
         SETTINGS
       </button>
     </div>
@@ -460,6 +478,7 @@
     {errorText}
     {locationCount}
     {dryRun}
+    {settingsReady}
     {cleanResult}
     {cleanProgress}
     {cleanError}
@@ -482,9 +501,9 @@
 <SettingsDialog
   open={settingsOpen}
   {settings}
+  ready={settingsReady}
   error={settingsError}
   onSave={saveUserSettings}
-  onRecover={recoverCorruptSettings}
   onClose={() => {
     settingsOpen = false;
     settingsError = "";
@@ -653,8 +672,13 @@
     cursor: pointer;
   }
 
-  .settings:hover {
+  .settings:not(:disabled):hover {
     color: var(--ink-80);
+  }
+
+  .settings:disabled {
+    color: var(--ink-35);
+    cursor: default;
   }
 
   .settings:focus-visible {

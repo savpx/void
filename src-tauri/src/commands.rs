@@ -1,6 +1,6 @@
 //! Tauri commands for the read-only scan and the confirmed cleaner.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime};
@@ -256,12 +256,6 @@ fn run_clean_blocking(app: &AppHandle, request: &CleanRequest) -> Result<CleanRe
     let path_guard = RealPathGuard;
     let recycler = WindowsRecycler;
 
-    let retention_days = known
-        .local_app_data
-        .as_ref()
-        .map(|base| settings::load(&base.join("Void")).log_retention_days)
-        .unwrap_or_else(|| Settings::default().log_retention_days);
-
     let log_directory = if request.dry_run {
         None
     } else {
@@ -274,6 +268,9 @@ fn run_clean_blocking(app: &AppHandle, request: &CleanRequest) -> Result<CleanRe
                 .join("logs"),
         )
     };
+
+    let retention_days =
+        retention_days_for(log_directory.as_deref(), known.local_app_data.as_deref());
 
     let mut log = match &log_directory {
         Some(directory) => {
@@ -326,6 +323,19 @@ fn run_clean_blocking(app: &AppHandle, request: &CleanRequest) -> Result<CleanRe
     }
 
     outcome
+}
+
+/// Retention days for a clean. Retention only matters when a log is written,
+/// so when there is no log directory (a dry run) `settings.json` is never
+/// read, and therefore never created or recovered.
+fn retention_days_for(log_directory: Option<&Path>, local_app_data: Option<&Path>) -> u32 {
+    if log_directory.is_none() {
+        return Settings::default().log_retention_days;
+    }
+
+    local_app_data
+        .map(|base| settings::load(&base.join("Void")).log_retention_days)
+        .unwrap_or_else(|| Settings::default().log_retention_days)
 }
 
 /// The app's own executable directory and its whole `%LOCALAPPDATA%\Void`
@@ -453,6 +463,37 @@ mod tests {
             Path::new(r"C:\Users\tester\AppData\Local\Void\logs\clean.log"),
             &excluded
         ));
+    }
+
+    #[test]
+    fn a_dry_run_never_reads_or_rewrites_the_settings_file() {
+        use crate::cleaner::test_support::TempFixture;
+        use std::fs;
+
+        let fixture = TempFixture::new("commands-dry-run-settings");
+        let base = fixture.path();
+        let void = base.join("Void");
+        fs::create_dir_all(&void).expect("create data directory");
+        let settings_path = void.join("settings.json");
+        fs::write(&settings_path, b"{not json").expect("write corrupt settings");
+        let before = fs::read(&settings_path).expect("read corrupt settings");
+
+        // A dry run passes no log directory, so the settings file is untouched.
+        let days = retention_days_for(None, Some(base));
+        assert_eq!(days, Settings::default().log_retention_days);
+        assert_eq!(
+            fs::read(&settings_path).expect("read settings after the dry run"),
+            before,
+            "a dry run must not create or rewrite settings.json"
+        );
+
+        // A real run does read it, recovering the corrupt file.
+        let days = retention_days_for(Some(&void.join("logs")), Some(base));
+        assert_eq!(days, Settings::default().log_retention_days);
+        let recovered: Settings =
+            serde_json::from_slice(&fs::read(&settings_path).expect("read recovered settings"))
+                .expect("recovered settings are valid JSON");
+        assert!(recovered.corrupt_recovered);
     }
 
     #[test]

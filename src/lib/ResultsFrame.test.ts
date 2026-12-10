@@ -101,6 +101,7 @@ function props(overrides: Partial<Props> = {}): Props {
     errorText: "",
     locationCount: 3,
     dryRun: false,
+    settingsReady: true,
     cleanResult: null,
     cleanProgress: null,
     cleanError: "",
@@ -190,5 +191,22 @@ describe("ResultsFrame", () => {
 
     expect(row("Temporary files").classList.contains("dimmed")).toBe(true);
     expect(checkbox("Temporary files").disabled).toBe(true);
+  });
+
+  it("disables SETTINGS while a clean runs or the settings are not loaded", async () => {
+    const { rerender } = render(ResultsFrame, {
+      props: props({ phase: "results" }),
+    });
+    const settings = screen.getByRole("button", {
+      name: "SETTINGS",
+    }) as HTMLButtonElement;
+    expect(settings.disabled).toBe(false);
+
+    await rerender({ settingsReady: false });
+    expect(settings.disabled).toBe(true);
+
+    // A settings write during a real clean must not relabel the run.
+    await rerender({ settingsReady: true, phase: "cleaning" });
+    expect(settings.disabled).toBe(true);
   });
 });

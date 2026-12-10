@@ -39,7 +39,8 @@ Checksum
 --------
 SHA-256 (Void.exe): @VOID_SHA256@
 
-The SHA256SUMS file next to the zip contains the SHA-256 of the zip itself.
+The SHA256SUMS file next to the zip has one line per download: the SHA-256 of
+the zip and of the installer.
 
 Source and license
 ------------------

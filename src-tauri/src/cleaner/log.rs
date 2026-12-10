@@ -220,15 +220,14 @@ fn stale_logs_at(
     let mut logs: Vec<(i64, PathBuf)> = Vec::new();
     for entry in entries {
         let entry = entry?;
-        let file_type = entry.file_type()?;
-        if !file_type.is_file() || file_type.is_symlink() {
+        // `metadata` does not follow reparse points, so its attributes expose
+        // a symlink, a junction or a cloud placeholder. One entry that cannot
+        // be read must not abort retention of the others.
+        let Ok(metadata) = entry.metadata() else {
             continue;
-        }
+        };
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !is_clean_log(&name) {
-            continue;
-        }
-        let Some(day) = log_day(&name) else {
+        let Some(day) = stale_day(&name, metadata.is_file(), metadata.file_attributes()) else {
             continue;
         };
         if today - day > retention_days {
@@ -242,6 +241,17 @@ fn stale_logs_at(
             .then_with(|| left_path.cmp(right_path))
     });
     Ok(logs.into_iter().map(|(_, path)| path).collect())
+}
+
+/// Days since the Unix epoch encoded by a clean-log name that retention may
+/// recycle. Anything that is not a regular file, and every reparse point
+/// (symlink, junction or cloud placeholder), returns `None` even when the name
+/// looks like an old log.
+fn stale_day(name: &str, is_file: bool, attributes: u32) -> Option<i64> {
+    if !is_file || is_reparse_attributes(attributes) || !is_clean_log(name) {
+        return None;
+    }
+    log_day(name)
 }
 
 /// Days since the Unix epoch encoded by the leading `YYYYMMDD` of a clean log
@@ -367,6 +377,20 @@ mod tests {
         assert!(is_reparse_attributes(
             FILE_ATTRIBUTE_REPARSE_POINT | 0x0000_0010
         ));
+    }
+
+    #[test]
+    fn retention_skips_reparse_point_entries() {
+        // A symlink or a cloud placeholder can carry an old clean-log name.
+        // Its attributes, not `is_symlink()`, decide that it is not ours.
+        let name = "clean-20200101-120000.log";
+        assert!(stale_day(name, true, 0).is_some());
+        assert_eq!(stale_day(name, true, FILE_ATTRIBUTE_REPARSE_POINT), None);
+        assert_eq!(
+            stale_day(name, true, FILE_ATTRIBUTE_REPARSE_POINT | 0x0000_0020),
+            None
+        );
+        assert_eq!(stale_day(name, false, 0), None);
     }
 
     #[test]

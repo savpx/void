@@ -9,12 +9,24 @@
 ; Remove the data only when the user ticks "Delete app data" in the uninstaller
 ; and this is a real uninstall, not the silent uninstall an update runs first.
 ; Nothing else lives in %LOCALAPPDATA%\Void, so only Void's own data is removed.
+; No deletion is recursive. A junction or symlink at logs\ must never be
+; followed, so the logs are only touched when the reparse bit (0x400, checked by
+; FileFunc's REPARSE_POINT attribute) is clear.
+; A save that crashed can leave settings.json.tmp-<pid>-<n> behind, so those
+; are deleted with the settings file.
+
+!include "FileFunc.nsh"
 
 !macro NSIS_HOOK_POSTUNINSTALL
   ${If} $DeleteAppDataCheckboxState = 1
   ${AndIf} $UpdateMode <> 1
-    RMDir /r "$LOCALAPPDATA\Void\logs"
+    ${GetFileAttributes} "$LOCALAPPDATA\Void\logs" "REPARSE_POINT" $0
+    ${If} $0 != 1
+      Delete "$LOCALAPPDATA\Void\logs\*.log"
+      RMDir "$LOCALAPPDATA\Void\logs"
+    ${EndIf}
     Delete "$LOCALAPPDATA\Void\settings.json"
+    Delete "$LOCALAPPDATA\Void\settings.json.tmp-*"
     RMDir "$LOCALAPPDATA\Void"
   ${EndIf}
 !macroend
