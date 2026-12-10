@@ -128,12 +128,13 @@ impl WindowsRecycler {
             .map_err(|_| "the shell thread panicked".to_string())?
     }
 
-    /// Delete every path directly with `DeleteFileW`, one OS call each. Before
-    /// each call the parent directory is canonicalized again and must still be
-    /// under `owning_root`; a changed parent fails that file instead of
-    /// deleting it. A failed path is recorded and the batch continues: a
-    /// locked or read-only file never stops the rest. No attributes are
-    /// cleared and there is no shell fallback.
+    /// Delete every path directly with `DeleteFileW`, one OS call each. The
+    /// owning root and each path's parent are both canonicalized again and must
+    /// still match, with equality allowed: a file directly in the root is
+    /// valid. A changed or foreign parent fails that file instead of deleting
+    /// it. A failed path is recorded and the batch continues: a locked or
+    /// read-only file never stops the rest. No attributes are cleared and there
+    /// is no shell fallback.
     fn permanent_delete_with_timing(
         &self,
         paths: &[PathBuf],
@@ -150,13 +151,24 @@ impl WindowsRecycler {
             );
         }
 
+        // The root is canonicalized once, so a short (RUNNER~1) or differently
+        // spelled root and a canonical parent are compared in the same form.
+        let canonical_root = std::fs::canonicalize(owning_root);
         let perform_started = Instant::now();
         let outcomes = paths
             .iter()
             .map(|path| {
+                let Ok(root) = &canonical_root else {
+                    return RecycleOutcome::Failed(format!(
+                        "the owning root {} could not be canonicalized; nothing was deleted",
+                        owning_root.display()
+                    ));
+                };
                 let parent = path.parent().unwrap_or_else(|| Path::new(""));
                 match std::fs::canonicalize(parent) {
-                    Ok(canonical) if is_under(owning_root, &canonical) => {}
+                    // `is_under` allows equality, so a file directly in the
+                    // category root passes.
+                    Ok(canonical) if is_under(root, &canonical) => {}
                     Ok(_) => {
                         return RecycleOutcome::Failed(format!(
                             "the parent directory {} is no longer under {}; nothing was deleted",
@@ -886,6 +898,89 @@ mod tests {
             other => panic!("expected a failed re-check, got {other:?}"),
         }
         assert!(file.exists(), "nothing outside the root is deleted");
+    }
+
+    #[test]
+    fn a_file_directly_in_the_root_is_deleted() {
+        let fixture = TempFixture::new("direct-delete-root");
+        let file = fixture.join("root-file.tmp");
+        std::fs::write(&file, b"x").expect("write fixture file");
+
+        let (outcome, _timing) = WindowsRecycler
+            .permanent_delete_with_timing(std::slice::from_ref(&file), fixture.path());
+
+        assert_eq!(outcome.outcomes, vec![RecycleOutcome::Deleted]);
+        assert!(!file.exists());
+    }
+
+    /// A differently spelled root (as CI's short RUNNER~1 path behaves) must be
+    /// canonicalized before the comparison, and a direct child must pass.
+    #[test]
+    fn a_non_canonical_root_still_allows_a_direct_child() {
+        let fixture = TempFixture::new("direct-delete-root-uncanonical");
+        let file = fixture.join("root-file.tmp");
+        std::fs::write(&file, b"x").expect("write fixture file");
+        let dotted_root = fixture.path().join(".");
+
+        let (outcome, _timing) =
+            WindowsRecycler.permanent_delete_with_timing(std::slice::from_ref(&file), &dotted_root);
+
+        assert_eq!(outcome.outcomes, vec![RecycleOutcome::Deleted]);
+        assert!(!file.exists());
+    }
+
+    /// CI runs under an 8.3 short path (`RUNNER~1`). A short root and a
+    /// canonical parent must still compare equal once both are canonicalized.
+    #[test]
+    fn a_short_name_root_still_allows_a_direct_child() {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+        use windows::Win32::Storage::FileSystem::GetShortPathNameW;
+        use windows::core::PCWSTR;
+
+        let fixture = TempFixture::new("direct-delete-short-root");
+        let file = fixture.join("root-file.tmp");
+        std::fs::write(&file, b"x").expect("write fixture file");
+
+        let wide: Vec<u16> = fixture
+            .path()
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut buffer = vec![0u16; 1024];
+        let length =
+            unsafe { GetShortPathNameW(PCWSTR(wide.as_ptr()), Some(&mut buffer)) } as usize;
+        if length == 0 || length >= buffer.len() {
+            eprintln!("8.3 short names are unavailable; test skipped");
+            return;
+        }
+        let short = PathBuf::from(std::ffi::OsString::from_wide(&buffer[..length]));
+        if short == fixture.path() {
+            eprintln!("this volume has no 8.3 alias for the fixture; test skipped");
+            return;
+        }
+
+        let (outcome, _timing) =
+            WindowsRecycler.permanent_delete_with_timing(std::slice::from_ref(&file), &short);
+
+        assert_eq!(outcome.outcomes, vec![RecycleOutcome::Deleted]);
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn a_file_in_a_subdirectory_is_deleted() {
+        let fixture = TempFixture::new("direct-delete-subdir");
+        let subdirectory = fixture.join("nested");
+        std::fs::create_dir(&subdirectory).expect("create subdirectory");
+        let file = subdirectory.join("nested-file.tmp");
+        std::fs::write(&file, b"x").expect("write fixture file");
+
+        let (outcome, _timing) = WindowsRecycler
+            .permanent_delete_with_timing(std::slice::from_ref(&file), fixture.path());
+
+        assert_eq!(outcome.outcomes, vec![RecycleOutcome::Deleted]);
+        assert!(!file.exists());
     }
 
     #[test]
