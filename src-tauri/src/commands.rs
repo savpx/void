@@ -27,6 +27,8 @@ pub struct CategoryInfo {
     pub description: String,
     pub risk: String,
     pub default_selected: bool,
+    /// Files here may be deleted permanently instead of recycled.
+    pub permanent_safe: bool,
 }
 
 impl From<&CategoryDef> for CategoryInfo {
@@ -40,6 +42,7 @@ impl From<&CategoryDef> for CategoryInfo {
                 Risk::Caution => "caution".to_string(),
             },
             default_selected: def.default_selected,
+            permanent_safe: def.permanent_safe,
         }
     }
 }
@@ -69,16 +72,52 @@ pub fn get_settings() -> Settings {
 }
 
 /// Validate and atomically replace `%LOCALAPPDATA%\Void\settings.json`.
+///
+/// The acknowledgement is owned by `acknowledge_permanent_delete`: whatever a
+/// snapshot sends for `permanent_delete_ack` is ignored and the stored flag is
+/// kept. A stale save cannot clear it and a script cannot pre-ack it.
 #[tauri::command]
 pub fn save_settings(settings: Settings) -> Result<(), String> {
     let directory = app_data_dir()
         .ok_or_else(|| "cannot resolve %LOCALAPPDATA% for the settings file".to_string())?;
-    settings::save(&directory, &settings).map_err(|error| {
+    save_settings_in(&directory, settings)
+}
+
+fn save_settings_in(directory: &Path, mut settings: Settings) -> Result<(), String> {
+    // Reload the flag from the file, never from the snapshot.
+    settings.permanent_delete_ack = settings::load(directory).permanent_delete_ack;
+    settings::save(directory, &settings).map_err(|error| {
         format!(
             "could not save settings to {}: {error}",
-            directory.join("settings.json").display()
+            directory.join(settings::SETTINGS_FILE).display()
         )
     })
+}
+
+/// Record the one-time permanent-delete acknowledgement.
+///
+/// It never accepts a settings snapshot: it reloads the file, changes only
+/// this flag, keeps every other field and saves. A file from a newer schema is
+/// refused by `settings::save`, so this can never downgrade it.
+#[tauri::command]
+pub fn acknowledge_permanent_delete() -> Result<Settings, String> {
+    let directory = app_data_dir()
+        .ok_or_else(|| "cannot resolve %LOCALAPPDATA% for the settings file".to_string())?;
+    acknowledge_permanent_delete_in(&directory)
+}
+
+fn acknowledge_permanent_delete_in(directory: &Path) -> Result<Settings, String> {
+    let path = directory.join(settings::SETTINGS_FILE);
+    let mut settings = settings::load_acknowledgeable(directory)
+        .map_err(|error| format!("could not acknowledge permanent deletion in {error}"))?;
+    settings.permanent_delete_ack = true;
+    settings::save(directory, &settings).map_err(|error| {
+        format!(
+            "could not acknowledge permanent deletion in {}: {error}",
+            path.display()
+        )
+    })?;
+    Ok(settings)
 }
 
 /// The live per-user autostart state. The installed build is the only build
@@ -296,6 +335,12 @@ fn run_clean_blocking(app: &AppHandle, request: &CleanRequest) -> Result<CleanRe
     let path_guard = RealPathGuard;
     let recycler = WindowsRecycler;
 
+    // Fail before any log is created: the caller's belief AND the settings file
+    // must both allow permanent deletion. The acknowledgement itself is checked
+    // against the plan, once the file counts are known.
+    let (permanent_regenerable, permanent_ack) =
+        resolve_permanent_delete(known.local_app_data.as_deref(), request)?;
+
     let log_directory = if request.dry_run {
         None
     } else {
@@ -347,6 +392,8 @@ fn run_clean_blocking(app: &AppHandle, request: &CleanRequest) -> Result<CleanRe
         &excluded,
         log.as_mut().map(|log| log as &mut dyn LogSink),
         log_path.as_deref(),
+        permanent_regenerable,
+        permanent_ack,
         &|progress: CleanProgress| {
             let mut last_emit = last_emit.lock().expect("progress throttle poisoned");
             let should_emit =
@@ -365,9 +412,37 @@ fn run_clean_blocking(app: &AppHandle, request: &CleanRequest) -> Result<CleanRe
     outcome
 }
 
+/// Resolve the permanent-delete policy and acknowledgement for one clean.
+///
+/// The caller's flag and the settings file must both say yes; neither alone can
+/// enable permanent deletion. A real run loads the settings and may recover a
+/// corrupt file; a dry run only peeks, so it never creates, recovers or rewrites
+/// `settings.json`. An unresolvable data directory is an error, never a silent
+/// fallback to defaults.
+fn resolve_permanent_delete(
+    local_app_data: Option<&Path>,
+    request: &CleanRequest,
+) -> Result<(bool, bool), String> {
+    let Some(base) = local_app_data else {
+        return Err(
+            "cannot resolve %LOCALAPPDATA%, so the permanent-delete setting cannot be checked"
+                .to_string(),
+        );
+    };
+    let directory = base.join("Void");
+    let settings = if request.dry_run {
+        settings::peek(&directory)
+    } else {
+        settings::load(&directory)
+    };
+
+    let effective = request.permanent_delete_regenerable && settings.permanent_delete_regenerable;
+    Ok((effective, settings.permanent_delete_ack))
+}
+
 /// Retention days for a clean. Retention only matters when a log is written,
-/// so when there is no log directory (a dry run) `settings.json` is never
-/// read, and therefore never created or recovered.
+/// so when there is no log directory (a dry run) this function does not read
+/// `settings.json` and can never create or recover it.
 fn retention_days_for(log_directory: Option<&Path>, local_app_data: Option<&Path>) -> u32 {
     if log_directory.is_none() {
         return Settings::default().log_retention_days;
@@ -506,7 +581,7 @@ mod tests {
     }
 
     #[test]
-    fn a_dry_run_never_reads_or_rewrites_the_settings_file() {
+    fn a_dry_run_never_creates_or_rewrites_the_settings_file() {
         use crate::cleaner::test_support::TempFixture;
         use std::fs;
 
@@ -514,11 +589,11 @@ mod tests {
         let base = fixture.path();
         let void = base.join("Void");
         fs::create_dir_all(&void).expect("create data directory");
-        let settings_path = void.join("settings.json");
+        let settings_path = void.join(settings::SETTINGS_FILE);
         fs::write(&settings_path, b"{not json").expect("write corrupt settings");
         let before = fs::read(&settings_path).expect("read corrupt settings");
 
-        // A dry run passes no log directory, so the settings file is untouched.
+        // A dry run passes no log directory, so retention never reads the file.
         let days = retention_days_for(None, Some(base));
         assert_eq!(days, Settings::default().log_retention_days);
         assert_eq!(
@@ -534,6 +609,266 @@ mod tests {
             serde_json::from_slice(&fs::read(&settings_path).expect("read recovered settings"))
                 .expect("recovered settings are valid JSON");
         assert!(recovered.corrupt_recovered);
+    }
+
+    /// A request helper for the policy tests.
+    fn policy_request(ids: &[&str], dry_run: bool, client: bool) -> CleanRequest {
+        CleanRequest {
+            category_ids: ids.iter().map(|id| (*id).to_string()).collect(),
+            dry_run,
+            confirmed: true,
+            permanent_delete_regenerable: client,
+        }
+    }
+
+    #[test]
+    fn a_dry_run_peeks_the_permanent_setting_without_writing() {
+        use crate::cleaner::test_support::TempFixture;
+        use std::fs;
+
+        let fixture = TempFixture::new("commands-dry-run-peek");
+        let base = fixture.path();
+        let void = base.join("Void");
+        fs::create_dir_all(&void).expect("create data directory");
+        let settings_path = void.join(settings::SETTINGS_FILE);
+        fs::write(&settings_path, b"{not json").expect("write corrupt settings");
+        let before = fs::read(&settings_path).expect("read corrupt settings");
+
+        // A corrupt file is untrusted: permanent deletion stays off in both
+        // reads, and the peek never rewrites it.
+        let (effective, _ack) =
+            resolve_permanent_delete(Some(base), &policy_request(&["crash_dumps"], true, true))
+                .expect("dry run policy");
+        assert!(!effective);
+        assert_eq!(
+            fs::read(&settings_path).expect("read settings after the peek"),
+            before,
+            "a dry run must not recover or rewrite the settings file"
+        );
+        let (effective, _ack) =
+            resolve_permanent_delete(Some(base), &policy_request(&["crash_dumps"], false, true))
+                .expect("real run policy");
+        assert!(!effective);
+    }
+
+    #[test]
+    fn permanent_deletion_needs_both_the_client_and_the_file() {
+        use crate::cleaner::test_support::TempFixture;
+
+        let fixture = TempFixture::new("commands-permanent-policy");
+        let base = fixture.path();
+        let void = base.join("Void");
+        let on = Settings {
+            permanent_delete_ack: true,
+            ..Settings::default()
+        };
+        settings::save(&void, &on).expect("save settings");
+
+        assert!(
+            resolve_permanent_delete(Some(base), &policy_request(&["crash_dumps"], false, true))
+                .expect("both say yes")
+                .0
+        );
+        assert!(
+            !resolve_permanent_delete(Some(base), &policy_request(&["crash_dumps"], false, false))
+                .expect("the client said no")
+                .0,
+            "the client alone cannot enable it"
+        );
+
+        let off = Settings {
+            permanent_delete_regenerable: false,
+            permanent_delete_ack: true,
+            ..Settings::default()
+        };
+        settings::save(&void, &off).expect("save settings");
+        assert!(
+            !resolve_permanent_delete(Some(base), &policy_request(&["crash_dumps"], false, true))
+                .expect("the file said no")
+                .0,
+            "the file alone cannot enable it"
+        );
+    }
+
+    #[test]
+    fn an_unresolvable_data_directory_is_an_error_not_defaults() {
+        let error = resolve_permanent_delete(None, &policy_request(&["crash_dumps"], false, true))
+            .expect_err("no %LOCALAPPDATA% must not fall back to defaults");
+
+        assert!(error.contains("%LOCALAPPDATA%"), "{error}");
+        assert!(!error.contains("acknowledged"), "{error}");
+    }
+
+    #[test]
+    fn the_acknowledgement_command_preserves_every_other_field() {
+        use crate::cleaner::test_support::TempFixture;
+
+        let fixture = TempFixture::new("commands-ack");
+        let base = fixture.path();
+        let directory = base.join("Void");
+        let saved = Settings {
+            dry_run_default: true,
+            permanent_delete_regenerable: false,
+            log_retention_days: 90,
+            ..Settings::default()
+        };
+        settings::save(&directory, &saved).expect("save settings");
+
+        let acknowledged = acknowledge_permanent_delete_in(&directory).expect("acknowledge");
+
+        assert!(acknowledged.permanent_delete_ack);
+        assert_eq!(
+            acknowledged,
+            Settings {
+                permanent_delete_ack: true,
+                ..saved
+            }
+        );
+        assert_eq!(
+            settings::load(&directory),
+            acknowledged,
+            "the saved file is the reloaded value"
+        );
+    }
+
+    #[test]
+    fn the_acknowledgement_never_downgrades_a_newer_file() {
+        use crate::cleaner::test_support::TempFixture;
+        use std::fs;
+
+        let fixture = TempFixture::new("commands-ack-newer");
+        let base = fixture.path();
+        let directory = base.join("Void");
+        fs::create_dir_all(&directory).expect("create data directory");
+        let raw =
+            r#"{"version":3,"dry_run_default":false,"log_retention_days":30,"language":"en"}"#;
+        let path = directory.join(settings::SETTINGS_FILE);
+        fs::write(&path, raw).expect("write newer settings");
+
+        let error =
+            acknowledge_permanent_delete_in(&directory).expect_err("a newer file must be refused");
+
+        assert!(error.contains("newer"), "{error}");
+        assert_eq!(
+            fs::read_to_string(&path).expect("read newer settings"),
+            raw,
+            "the newer file must be untouched"
+        );
+    }
+
+    #[test]
+    fn save_settings_ignores_the_snapshot_acknowledgement() {
+        use crate::cleaner::test_support::TempFixture;
+
+        let fixture = TempFixture::new("commands-save-ack");
+        let base = fixture.path();
+        let directory = base.join("Void");
+
+        settings::save(
+            &directory,
+            &Settings {
+                permanent_delete_ack: true,
+                ..Settings::default()
+            },
+        )
+        .expect("save an acknowledged file");
+
+        // A stale snapshot that says false must not clear the stored ack.
+        save_settings_in(
+            &directory,
+            Settings {
+                dry_run_default: true,
+                ..Settings::default()
+            },
+        )
+        .expect("save settings");
+        let reloaded = settings::load(&directory);
+        assert!(reloaded.permanent_delete_ack);
+        assert!(reloaded.dry_run_default);
+
+        // A snapshot that claims true must not pre-ack a file either.
+        settings::save(&directory, &Settings::default()).expect("save an unacknowledged file");
+        save_settings_in(
+            &directory,
+            Settings {
+                permanent_delete_ack: true,
+                ..Settings::default()
+            },
+        )
+        .expect("save settings");
+        assert!(
+            !settings::load(&directory).permanent_delete_ack,
+            "only the acknowledgement command may set the flag"
+        );
+    }
+
+    #[test]
+    fn the_acknowledgement_refuses_a_file_it_cannot_trust() {
+        use crate::cleaner::test_support::TempFixture;
+        use std::fs;
+
+        let fixture = TempFixture::new("commands-ack-untrusted");
+        let base = fixture.path();
+        let directory = base.join("Void");
+        fs::create_dir_all(&directory).expect("create data directory");
+        let path = directory.join(settings::SETTINGS_FILE);
+
+        // Corrupt: refused, and the bytes are left exactly as they were.
+        fs::write(&path, b"{not json").expect("write corrupt settings");
+        let error = acknowledge_permanent_delete_in(&directory)
+            .expect_err("a corrupt file must not be acknowledged");
+        assert!(error.contains("not valid JSON"), "{error}");
+        assert_eq!(
+            fs::read(&path).expect("read the corrupt file"),
+            b"{not json"
+        );
+
+        // Unreadable: a directory in place of the file stays a directory.
+        fs::remove_file(&path).expect("remove the corrupt file");
+        fs::create_dir(&path).expect("create a directory where settings.json should be");
+        let error = acknowledge_permanent_delete_in(&directory)
+            .expect_err("an unreadable file must not be acknowledged");
+        assert!(error.contains("could not be read"), "{error}");
+        assert!(path.is_dir(), "the unreadable entry is untouched");
+        fs::remove_dir(&path).expect("remove the directory entry");
+    }
+
+    #[test]
+    fn the_acknowledgement_creates_the_first_settings_file() {
+        use crate::cleaner::test_support::TempFixture;
+        use std::fs;
+
+        let fixture = TempFixture::new("commands-ack-missing");
+        let base = fixture.path();
+        let directory = base.join("Void");
+        let path = directory.join(settings::SETTINGS_FILE);
+        assert!(!path.exists());
+
+        let acknowledged =
+            acknowledge_permanent_delete_in(&directory).expect("a fresh install can acknowledge");
+
+        assert!(path.exists(), "the first file is written");
+        assert!(acknowledged.permanent_delete_ack);
+        assert!(acknowledged.permanent_delete_regenerable);
+        assert_eq!(acknowledged.version, 2);
+        assert!(!acknowledged.corrupt_recovered);
+
+        let raw = fs::read_to_string(&path).expect("read the new settings");
+        let json: serde_json::Value = serde_json::from_str(&raw).expect("valid JSON");
+        assert_eq!(json["version"], 2);
+        assert_eq!(json["permanent_delete_ack"], true);
+        assert_eq!(json["permanent_delete_regenerable"], true);
+        assert_eq!(json["dry_run_default"], false);
+        assert_eq!(json["log_retention_days"], 30);
+        assert_eq!(json["language"], "en");
+        assert_eq!(json["corrupt_recovered"], false);
+
+        let reloaded = settings::load(&directory);
+        assert_eq!(reloaded, acknowledged);
+        assert!(
+            !reloaded.corrupt_recovered,
+            "a fresh file must not raise the corrupt notice"
+        );
     }
 
     #[test]
@@ -622,6 +957,24 @@ mod tests {
                 .iter()
                 .any(|category| category.risk == "caution" && !category.default_selected),
             "at least one category must be cautionary and unselected by default"
+        );
+        assert!(
+            result.iter().all(|category| {
+                let def = CATEGORIES
+                    .iter()
+                    .find(|def| def.id == category.id)
+                    .expect("registry entry");
+                category.permanent_safe == def.permanent_safe
+            }),
+            "the command must expose the registry flag unchanged"
+        );
+        assert!(
+            !result
+                .iter()
+                .find(|category| category.id == "user_temp")
+                .expect("user_temp")
+                .permanent_safe,
+            "temporary files can hold unsaved work and are never permanent-safe"
         );
     }
 }

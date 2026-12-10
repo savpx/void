@@ -5,6 +5,7 @@
   import { version } from "../package.json";
   import ResultsFrame from "./lib/ResultsFrame.svelte";
   import SettingsDialog from "./lib/SettingsDialog.svelte";
+  import PermanentDeleteWarning from "./lib/PermanentDeleteWarning.svelte";
   import {
     DEFAULT_CATEGORY_COUNT,
     DEFAULT_SETTINGS,
@@ -57,17 +58,37 @@
   let autostartBusy = false;
   /** True once `get_settings` resolved or failed; defaults count as loaded. */
   let settingsReady = $state(false);
+  /** True when the settings file could not be read; cleaning is blocked. */
+  let settingsLoadFailed = $state(false);
   /**
    * Bumped by every save, so a settings read that started earlier cannot
    * overwrite what the user just saved.
    */
   let settingsGeneration = 0;
+  /** The one-time permanent-delete warning, shown before the confirmation. */
+  let permanentWarningOpen = $state(false);
+  let permanentAckBusy = $state(false);
+  let permanentAckError = $state("");
+  /** Resolves the pending clean confirmation once the warning is answered. */
+  let confirmResolver: ((allowed: boolean) => void) | null = null;
 
   let locationCount = $derived(categories.length || DEFAULT_CATEGORY_COUNT);
   let currentCategory = $derived(
     progressCategoryId === null
       ? null
       : (categories.find((category) => category.id === progressCategoryId)?.name ?? null),
+  );
+  /** Selected categories that a real clean would delete permanently. */
+  let warningCategories = $derived.by(() =>
+    categories.filter((category) => {
+      if (!category.permanent_safe || !selected.includes(category.id)) {
+        return false;
+      }
+      const item = result?.items.find(
+        (candidate) => candidate.category_id === category.id,
+      );
+      return (item?.files ?? 0) > 0;
+    }),
   );
 
   async function loadCategories() {
@@ -264,6 +285,7 @@
       // Any settings read that started before this save is now stale.
       settingsGeneration += 1;
       settings = next;
+      settingsLoadFailed = false;
       // A save must never relabel a run that already started, finished or is
       // running; idle and the results screen both seed the next run.
       if (!dryRunTouched && (phase === "idle" || phase === "results")) {
@@ -273,6 +295,76 @@
     } catch (error) {
       settingsError = describeError(error);
       throw error;
+    }
+  }
+
+  /**
+   * A real clean may open its confirmation dialog only after the one-time
+   * warning about permanent deletion is acknowledged and saved.
+   */
+  function needsPermanentWarning(): boolean {
+    return (
+      !dryRun &&
+      !settingsLoadFailed &&
+      settings.permanent_delete_regenerable &&
+      !settings.permanent_delete_ack &&
+      warningCategories.length > 0
+    );
+  }
+
+  async function requestCleanConfirm(): Promise<boolean> {
+    // Re-read the file before showing the confirmation: the tags must promise
+    // exactly what the backend will do, and an external edit must win. This is
+    // also the retry after a failed read. A failed read blocks the clean and
+    // shows the error instead of guessing.
+    try {
+      const fresh = await loadSettings();
+      settingsGeneration += 1;
+      settings = fresh;
+      settingsReady = true;
+      settingsLoadFailed = false;
+    } catch {
+      settingsLoadFailed = true;
+      return false;
+    }
+    if (!needsPermanentWarning()) {
+      return true;
+    }
+    permanentAckError = "";
+    permanentWarningOpen = true;
+    return new Promise<boolean>((resolve) => {
+      confirmResolver = resolve;
+    });
+  }
+
+  function finishPermanentWarning(allowed: boolean) {
+    permanentWarningOpen = false;
+    const resolve = confirmResolver;
+    confirmResolver = null;
+    resolve?.(allowed);
+  }
+
+  async function acknowledgePermanentDelete() {
+    if (permanentAckBusy) {
+      return;
+    }
+    permanentAckBusy = true;
+    permanentAckError = "";
+    try {
+      // The command reloads the file and changes only the acknowledgement, so
+      // a stale or partial snapshot can never overwrite another setting. It
+      // saves before the clean starts; a failure keeps the warning open.
+      const acknowledged = await invoke<Settings>(
+        "acknowledge_permanent_delete",
+      );
+      settingsGeneration += 1;
+      settings = acknowledged;
+      settingsLoadFailed = false;
+      finishPermanentWarning(true);
+    } catch (error) {
+      permanentAckError = describeError(error);
+    } finally {
+      permanentAckBusy = false;
     }
   }
 
@@ -314,6 +406,7 @@
       category_ids: [...selected],
       dry_run: dryRun,
       confirmed: !dryRun,
+      permanent_delete_regenerable: settings.permanent_delete_regenerable,
     };
 
     cleanError = "";
@@ -397,6 +490,7 @@
           return;
         }
         settings = loaded;
+        settingsLoadFailed = false;
         // A switch the user already touched is their explicit choice, and a
         // read that arrives after a run started must not relabel it.
         if (!dryRunTouched && (phase === "idle" || phase === "results")) {
@@ -404,9 +498,10 @@
         }
       })
       .catch(() => {
-        // Defaults stay visible and seed the dialog; a failed read never
-        // blocks the app.
+        // The settings could not be read. Cleaning stays blocked until a
+        // successful read or save, so no clean can turn permanent unannounced.
         settingsReady = true;
+        settingsLoadFailed = true;
       });
 
     let disposed = false;
@@ -535,6 +630,10 @@
     {locationCount}
     {dryRun}
     {settingsReady}
+    settingsBlocked={settingsLoadFailed}
+    permanentRegenerable={settingsReady &&
+      !settingsLoadFailed &&
+      settings.permanent_delete_regenerable}
     {cleanResult}
     {cleanProgress}
     {cleanError}
@@ -548,11 +647,24 @@
         dryRunTouched = true;
       }
     }}
+    onRequestConfirm={requestCleanConfirm}
     onConfirmClean={() => void confirmClean()}
     onBackToResults={backToResults}
     onOpenSettings={openSettings}
   />
 {/if}
+
+<PermanentDeleteWarning
+  open={permanentWarningOpen}
+  categories={warningCategories.map((category) => category.name)}
+  busy={permanentAckBusy}
+  error={permanentAckError}
+  onConfirm={() => void acknowledgePermanentDelete()}
+  onCancel={() => finishPermanentWarning(false)}
+  onClosed={() => {
+    permanentWarningOpen = false;
+  }}
+/>
 
 <SettingsDialog
   open={settingsOpen}
@@ -560,6 +672,7 @@
   {autostart}
   {autostartReadFailed}
   ready={settingsReady}
+  blocked={settingsLoadFailed}
   error={settingsError}
   {autostartError}
   onSave={saveUserSettings}

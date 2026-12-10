@@ -4,10 +4,14 @@ Void @VOID_VERSION@ - portable Windows x64 build
 Void is a minimal, user-space disk cleanup tool for Windows. It scans a fixed
 whitelist of user-level locations, shows how much space can be reclaimed and
 why each category is safe, and deletes only after you confirm. Files normally go
-to the Recycle Bin, so they can be restored until the bin is emptied. If the bin
+to the Recycle Bin, so they can be restored until the bin is emptied. The
+exception is regenerable data such as browser, chat and package caches,
+thumbnails, error reports and crash dumps: Void deletes those permanently by
+default, after a one-time warning, because they rebuild themselves. Turn that off
+in Settings -> PERMANENT DELETE. %TEMP% always goes to the Recycle Bin. If the bin
 cannot hold a file (for example, it is disabled, full, or on a volume that does
-not support it), Windows may delete the file permanently. Void reports that file
-as permanently deleted.
+not support it), Windows may delete the file permanently. Void reports every
+permanent deletion as such.
 
 How to run
 ----------

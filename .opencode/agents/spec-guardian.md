@@ -52,7 +52,7 @@ Your job is to answer one question: does this change keep the product contract, 
 
 Mandatory checks:
 1. Category registry: every category has an id, a plain-language description, a risk level and a default; the frontend category count and the Rust registry agree.
-2. Deletion: files go to the Recycle Bin by default. Permanent deletion is allowed only for the `recycle_bin` category and when the shell cannot hold a file, and the result must say `PERM`.
+2. Deletion: files go to the Recycle Bin by default. Permanent deletion is allowed only for the `recycle_bin` category, for a regenerable category from SPEC section 9 while `permanent_delete_regenerable` is on, and when the shell cannot hold a file. Every permanent deletion must say `PERM`, and a setting-driven deletion must be distinguishable from the bin-could-not-hold fallback.
 3. Dry run writes nothing: no file, no log, no Recycle Bin change.
 4. No administrator rights, no UAC, no writes outside the user profile, no tray, no background process, no autostart except the opt-in entry in the installed build.
 5. No telemetry, no network call at runtime, no secrets in code or logs.

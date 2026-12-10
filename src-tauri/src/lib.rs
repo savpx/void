@@ -16,6 +16,7 @@ pub fn run() {
             commands::clean,
             commands::get_settings,
             commands::save_settings,
+            commands::acknowledge_permanent_delete,
             commands::autostart_status,
             commands::set_autostart
         ])

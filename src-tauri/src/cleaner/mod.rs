@@ -1,9 +1,10 @@
-//! Confirmed cleaner that only moves files to the Recycle Bin.
+//! Confirmed cleaner that moves files to the Recycle Bin or, for regenerable
+//! categories with the setting on, deletes them permanently.
 //!
 //! Planning validates every root, execution streams files into bounded shell
 //! batches, and a failed Recycle Bin move is never retried with a permanent
 //! delete. The `recycle_bin` category is the one explicitly permanent action
-//! and marks its result as such.
+//! from the bin itself and marks its result as such.
 
 pub mod log;
 pub mod plan;

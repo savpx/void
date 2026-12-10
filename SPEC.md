@@ -11,6 +11,9 @@ whitelist of user-space locations, shows how much space can be reclaimed and
 why each category is safe, and deletes only after the user explicitly confirms.
 Files are normally moved to the Recycle Bin; when the bin cannot hold a file,
 the shell may delete it permanently and Void reports that outcome as such.
+Categories whose files regenerate themselves are deleted permanently by
+default, after a one-time warning; everything else still goes to the Recycle
+Bin.
 
 Void is deliberately small in scope. It does not clean the registry, does not
 "boost RAM", does not run in the background, and collects no telemetry.
@@ -49,7 +52,7 @@ Void is deliberately small in scope. It does not clean the registry, does not
 | UI stack | Tauri 2 + Svelte 5 + TypeScript |
 | Core | Rust |
 | Privileges | User-level only, never elevated in v1 |
-| Deletion | Recycle Bin by default; the recycle_bin category is explicitly permanent |
+| Deletion | Recycle Bin by default; regenerable categories are deleted permanently when `permanent_delete_regenerable` is on (default), after a one-time warning; the recycle_bin category is explicitly permanent |
 | Flow | Scan -> review -> confirm -> clean |
 | License | GPL-3.0-only, with the project name and logo kept as a trademark |
 | Telemetry | None |
@@ -62,9 +65,12 @@ Void is deliberately small in scope. It does not clean the registry, does not
 
 1. Whitelist only. No heuristics such as "older than 30 days" or "unused".
 2. Nothing is deleted without an explicit user action.
-3. Deletions are recoverable by default (Recycle Bin). If the bin cannot hold
-   a file, the shell may delete it permanently; the result reports it as
-   permanently deleted.
+3. Deletions are recoverable by default (Recycle Bin). The exception is a
+   category whose files regenerate themselves: when
+   `permanent_delete_regenerable` is on, those categories are deleted
+   permanently after a one-time warning. `user_temp` can hold unsaved work and
+   is never permanent. If the bin cannot hold a file, the shell may delete it
+   permanently; the result reports it as permanently deleted.
 4. No elevation in v1. The app must not be able to damage the OS.
 5. No telemetry and no network calls.
 6. Every category carries a plain-language explanation.
@@ -76,11 +82,14 @@ Void is deliberately small in scope. It does not clean the registry, does not
 3. The result shows the total reclaimable size and a list of categories with
    size, file count, risk badge and description.
 4. The user deselects what they want to keep and presses **Free N GB**.
-5. A confirmation dialog lists the selected categories and states that files
-   normally go to the Recycle Bin, that a file the bin cannot hold may be
-   deleted permanently and will be reported as permanently deleted, and that
-   the Recycle Bin itself will be permanently emptied when that category is
-   selected alone.
+5. A confirmation dialog lists the selected categories and which of them will
+   be permanently deleted and which go to the Recycle Bin. It states that files
+   in a permanent category cannot be restored, that a file the bin cannot hold
+   may be deleted permanently and will be reported as permanently deleted, and
+   that the Recycle Bin itself will be permanently emptied when that category
+   is selected alone. Before the first real clean that would permanently delete
+   files, a one-time warning lists those categories and requires explicit
+   acknowledgement.
 6. Cleaning runs with progress. The summary shows freed bytes, moved,
    permanently deleted, skipped and failed counts with reasons.
 7. A log file is written for the run and its path is shown in the summary.
@@ -123,21 +132,40 @@ Void is deliberately small in scope. It does not clean the registry, does not
 - Move files to the Recycle Bin using `IFileOperation` with `FOF_ALLOWUNDO |
   FOFX_RECYCLEONDELETE | FOF_WANTNUKEWARNING | FOF_NOCONFIRMATION | FOF_SILENT |
   FOF_NOERRORUI`.
-- Only files are moved. Directories that become empty are left in place.
+- With `permanent_delete_regenerable` on, categories marked regenerable in
+  section 9 are deleted permanently instead, with `DeleteFileW` called directly
+  for one validated path at a time. No COM and no shell are involved. A single
+  run may use both paths when the selection mixes categories. `user_temp` and
+  `recycle_bin` never take the permanent path.
+- On the permanent path, a locked, read-only or missing file is reported as
+  failed and the rest of the batch continues. File attributes are never
+  changed, directories are never recursed into by the deleter itself, and a
+  failure never falls back to the shell.
+- Before the first real clean that would permanently delete files, a one-time
+  warning lists the affected categories and states that the files cannot be
+  restored. The acknowledgement is written to `settings.json` before deletion
+  starts; if that save fails, the clean does not start. A real clean of a
+  permanent-safe category also requires that stored acknowledgement, and the
+  request flag and the settings file must both allow permanent deletion. A dry
+  run neither shows the warning nor deletes anything.
+- Only files are moved or deleted. Directories that become empty are left in
+  place.
 - Skip locked or in-use files and report them; do not retry in a loop.
 - A per-item failure never stops the walk: the remaining roots and categories
   are still cleaned. A shell abort retries the unattempted tail once in a fresh
   batch. If the retry leaves paths unattempted with no real per-item error, the
   affected category stops; later categories still run.
 - If moving to the Recycle Bin fails, do not fall back to permanent delete.
-  Report the failure.
+  Report the failure. The permanent path is only ever chosen by the setting and
+  the category flag, never to work around a failure.
 - If a volume or the Recycle Bin cannot hold a file and the shell deletes it
   permanently, a progress sink observes `PostDeleteItem` and the file is
-  reported as permanently deleted, never as moved.
+  reported as permanently deleted, never as moved. A setting-driven permanent
+  deletion is logged and reported separately from this fallback.
 - Emptying the Recycle Bin category is inherently permanent and is marked as
   such in the result and the log.
-- Before every shell batch, each path is re-checked: reparse points are
-  dropped, the path is canonicalized, and it must stay under its validated
+- Before every batch, shell or direct, each path is re-checked: reparse points
+  are dropped, the path is canonicalized, and it must stay under its validated
   root. Batches never span directories or roots.
 - A failure in one category must not abort the others.
 - Report freed bytes, moved count, permanently deleted count, skipped count and
@@ -147,17 +175,20 @@ Void is deliberately small in scope. It does not clean the registry, does not
 
 - A toggle computes what would be done without touching the disk.
 - A dry run does not require `confirmed: true`, creates no log, does not call
-  the recycler, and does not empty the Recycle Bin.
+  the recycler or the permanent deleter, does not empty the Recycle Bin and
+  never shows the permanent-delete warning.
 
 ### FR-5 Logging
 
 - One log file per run in `%LOCALAPPDATA%\Void\logs\`.
 - Format: one line per attempted path with timestamp, category, path, result
-  (`OK`, `PERM`, `FAIL`) and error. The permanent Recycle Bin action gets its
-  own `NOTE` line.
-- The log starts with a `NOTE` of the planned file and byte totals. It also
-  notes optional roots that were not found and any category stopped by a
-  shell-level abort, naming that category.
+  (`OK`, `PERM`, `FAIL`) and error. A `PERM` line says whether the deletion was
+  requested by the setting or forced because the bin could not hold the file.
+  The permanent Recycle Bin action gets its own `NOTE` line.
+- The log starts with a `NOTE` of the planned file and byte totals and a `NOTE`
+  naming every category that will be permanently deleted. It also notes
+  optional roots that were not found and any category stopped by a shell-level
+  abort, naming that category.
 - A scan whose Recycle Bin probe exceeds 5 s appends one `NOTE` line to
   `scan.log` in the same directory. Scan notes are separate from clean logs.
 - The file is flushed after every batch.
@@ -173,22 +204,39 @@ Void is deliberately small in scope. It does not clean the registry, does not
 
 ### FR-6 Settings
 
-- Schema version 1, stored in `%LOCALAPPDATA%\Void\settings.json`:
-  `{"version":1,"dry_run_default":false,"log_retention_days":30,"language":"en","corrupt_recovered":false}`.
+- Schema version 2, stored in `%LOCALAPPDATA%\Void\settings.json`:
+  `{"version":2,"dry_run_default":false,"permanent_delete_regenerable":true,"permanent_delete_ack":false,"log_retention_days":30,"language":"en","corrupt_recovered":false}`.
 - `dry_run_default` sets the initial state of the dry-run switch on the main
   window.
+- `permanent_delete_regenerable` defaults to `true`. When on, categories marked
+  regenerable in section 9 are deleted permanently; when off they go to the
+  Recycle Bin as before. `user_temp` and `recycle_bin` are not affected.
+- `permanent_delete_ack` starts as `false` and is set to `true` when the user
+  accepts the one-time permanent-delete warning. The acknowledgement is saved
+  before the first permanent deletion starts; a save failure aborts the clean.
+  Restarting or switching `permanent_delete_regenerable` does not reset it.
 - `log_retention_days` accepts 1 to 365 and drives clean-log retention.
 - `language` accepts only `en` in this version. The screen shows the current
   value as read-only English and notes that Russian arrives in v1.2.
 - Saves are atomic: the JSON is written to a temporary file in the same
   directory, flushed, then renamed over `settings.json`.
-- A missing file uses defaults without writing. A corrupt or invalid file is
-  replaced with defaults carrying `corrupt_recovered: true`; the settings
-  screen shows a one-time notice and the next save clears the flag.
+- A missing file is a fresh install: it uses the product defaults without
+  writing, and permanent deletion is on. A corrupt or invalid file is replaced
+  with untrusted defaults, with `permanent_delete_regenerable` forced off,
+  carrying `corrupt_recovered: true`; the settings screen shows a one-time notice
+  and the next save clears the flag.
+- A version 1 file is migrated in memory to version 2: every value it stores is
+  preserved, the two permanent-delete fields take their defaults, no corrupt
+  notice is shown and `corrupt_recovered` is not set. The next save writes
+  version 2. A version 1 file whose stored values fail validation is recovered
+  as corrupt.
 - A file that could not be read (a sharing or permission error) and a file
-  whose `version` is newer than this build use defaults in memory and are left
-  untouched. Only a file that was read but failed to parse or validate is
-  recovered.
+  whose `version` is newer than this build use untrusted defaults in memory,
+  with `permanent_delete_regenerable` forced off, and are left untouched. Only a
+  file that was read but failed to parse or validate is recovered.
+- `permanent_delete_ack` is written only by the acknowledgement command. A
+  settings save reloads the stored flag and keeps it, so a stale snapshot can
+  neither clear it nor set it.
 - No other configuration in `settings.json`. Autostart is not part of this
   file: it is only the per-user value `Void` under
   `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, which is off by default.
@@ -210,18 +258,25 @@ reads `TMP`/`TEMP`, so it is sanity-checked and falls back to
 `%WINDIR%` (or below it), `%LOCALAPPDATA%`, `%APPDATA%`, `%USERPROFILE%`,
 `%ProgramData%` (or below it), or `%USERPROFILE%\..` (`C:\Users`).
 
-| id | Path | Description | Risk | Default |
-|---|---|---|---|---|
-| `user_temp` | `%TEMP%` | Temporary files of the current user | safe | on |
-| `wer_reports` | `%LOCALAPPDATA%\Microsoft\Windows\WER` | Windows Error Reporting queue | safe | on |
-| `crash_dumps` | `%LOCALAPPDATA%\CrashDumps` | Application crash dumps | safe | on |
-| `chrome_cache` | `%LOCALAPPDATA%\Google\Chrome\User Data\*\Cache`, `Code Cache`, `GPUCache` | Chrome web cache | safe | on |
-| `edge_cache` | `%LOCALAPPDATA%\Microsoft\Edge\User Data\*\Cache`, `Code Cache`, `GPUCache` | Edge web cache | safe | on |
-| `firefox_cache` | `%LOCALAPPDATA%\Mozilla\Firefox\Profiles\*\cache2` | Firefox web cache | safe | on |
-| `app_caches` | Discord, Teams, Slack cache directories | Chat app caches | caution | off |
-| `package_caches` | npm, pip, NuGet v3 http cache, Cargo registry cache | Developer package caches | caution | off |
-| `recycle_bin` | `SHEmptyRecycleBin` | Empties the Recycle Bin permanently; can only be selected alone | caution | off |
-| `thumbnails` | `%LOCALAPPDATA%\Microsoft\Windows\Explorer\thumbcache_*.db` | Thumbnail cache, often locked by Explorer | caution | off |
+| id | Path | Description | Risk | Default | Permanent |
+|---|---|---|---|---|---|
+| `user_temp` | `%TEMP%` | Temporary files of the current user | safe | on | no |
+| `wer_reports` | `%LOCALAPPDATA%\Microsoft\Windows\WER` | Windows Error Reporting queue | safe | on | yes |
+| `crash_dumps` | `%LOCALAPPDATA%\CrashDumps` | Application crash dumps | safe | on | yes |
+| `chrome_cache` | `%LOCALAPPDATA%\Google\Chrome\User Data\*\Cache`, `Code Cache`, `GPUCache` | Chrome web cache | safe | on | yes |
+| `edge_cache` | `%LOCALAPPDATA%\Microsoft\Edge\User Data\*\Cache`, `Code Cache`, `GPUCache` | Edge web cache | safe | on | yes |
+| `firefox_cache` | `%LOCALAPPDATA%\Mozilla\Firefox\Profiles\*\cache2` | Firefox web cache | safe | on | yes |
+| `app_caches` | Discord, Teams, Slack cache directories | Chat app caches | caution | off | yes |
+| `package_caches` | npm, pip, NuGet v3 http cache, Cargo registry cache | Developer package caches | caution | off | yes |
+| `recycle_bin` | `SHEmptyRecycleBin` | Empties the Recycle Bin permanently; can only be selected alone | caution | off | no (empties) |
+| `thumbnails` | `%LOCALAPPDATA%\Microsoft\Windows\Explorer\thumbcache_*.db` | Thumbnail cache, often locked by Explorer | caution | off | yes |
+
+`Permanent` means the category is deleted permanently when
+`permanent_delete_regenerable` is on; with the setting off it goes to the
+Recycle Bin like every other category. `user_temp` can hold unsaved work and is
+always recycled. The `recycle_bin` category is never marked `permanent_safe` in
+the registry: it is emptied permanently by its own action, regardless of the
+setting, and is marked as such in its result.
 
 `recycle_bin` and `thumbnails` are never selected by default. `app_caches` and
 `package_caches` are only shown when a matching directory exists.
@@ -265,7 +320,8 @@ reads `TMP`/`TEMP`, so it is sanity-checked and falls back to
   - `scanner`: category registry, known folders, reparse detection, the
     read-only scan and the `FileOps` boundary.
   - `cleaner`: root validation, pre-scan, batch re-check, `IFileOperation`
-    recycling with a progress sink, `SHEmptyRecycleBin`, and clean logs.
+    recycling with a progress sink, direct `DeleteFileW` permanent deletion,
+    `SHEmptyRecycleBin`, and clean logs.
   - `commands`: Tauri commands `scan`, `clean`, `cancel_scan`, `scan_bin_timeout`,
     `categories`.
 - Frontend: Svelte 5 + TypeScript + Vite, no heavy UI library. Dark theme via
@@ -283,6 +339,7 @@ struct CategoryDef {
     description: &'static str,
     risk: Risk,           // Safe | Caution
     default_selected: bool,
+    permanent_safe: bool, // deleted permanently when the setting is on
 }
 
 struct ScanItem {
@@ -307,6 +364,7 @@ struct CleanRequest {
     category_ids: Vec<String>,
     dry_run: bool,
     confirmed: bool,       // required only for a real run
+    permanent_delete_regenerable: bool, // the UI's belief; the backend ANDs it with settings.json
 }
 
 struct CleanCategoryResult {
@@ -315,9 +373,11 @@ struct CleanCategoryResult {
     files: u64,            // pre-scan total
     moved: u64,            // recycled files only
     failed: u64,
-    permanent_deleted: u64,
+    permanent_deleted: u64, // setting-driven and bin-could-not-hold together
     skipped: u64,          // skipped files, plus one per validation-rejected root; missing optional roots are only logged
     bytes_moved: u64,
+    bytes_permanent: u64,  // bytes of every permanent deletion; not part of bytes_moved
+    permanent_by_setting: bool, // true when the setting chose the permanent path
     permanent: bool,       // true only for recycle_bin
     errors: Vec<String>,
 }
