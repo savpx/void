@@ -4,8 +4,11 @@ import App from "./App.svelte";
 import {
   DEFAULT_SETTINGS,
   type CategoryInfo,
+  type CleanRequest,
+  type CleanResult,
   type ScanItem,
   type ScanResult,
+  type Settings,
 } from "./lib/types";
 
 type EventHandler = (event: { payload: unknown }) => void;
@@ -93,6 +96,20 @@ function scanResult(): ScanResult {
   };
 }
 
+function cleanResult(): CleanResult {
+  return {
+    dry_run: false,
+    moved: 15,
+    failed: 0,
+    permanent_deleted: 0,
+    skipped: 0,
+    bytes_moved: 2_221_000,
+    log_path: "",
+    categories: [],
+    aborted: false,
+  };
+}
+
 /** Let Svelte and the mocked promises settle without relying on real timers. */
 async function flush() {
   await act(async () => {
@@ -151,6 +168,8 @@ describe("App scan timeout", () => {
       switch (command) {
         case "categories":
           return categories;
+        case "get_settings":
+          return { ...DEFAULT_SETTINGS };
         case "scan":
           return scanResult();
         case "scan_bin_timeout":
@@ -255,5 +274,264 @@ describe("App scan timeout", () => {
 
     await fireEvent.click(screen.getByRole("button", { name: "SETTINGS" }));
     await until(() => settingsDialog()?.open === true);
+  });
+
+  it("does not write settings when the dialog opens, and SAVE clears the corrupt flag", async () => {
+    invoke.mockImplementation((command: string) => {
+      switch (command) {
+        case "categories":
+          return Promise.resolve(categories);
+        case "get_settings":
+          return Promise.resolve({ ...DEFAULT_SETTINGS, corrupt_recovered: true });
+        case "save_settings":
+          return Promise.resolve(undefined);
+        case "scan_bin_timeout":
+          return Promise.resolve(undefined);
+        default:
+          throw new Error(`unexpected command: ${command}`);
+      }
+    });
+
+    render(App);
+    await until(() =>
+      invoke.mock.calls.some(([command]) => command === "get_settings"),
+    );
+    await flush();
+
+    const saveCalls = () =>
+      invoke.mock.calls.filter(([command]) => command === "save_settings")
+        .length;
+
+    await fireEvent.click(screen.getByRole("button", { name: "SETTINGS" }));
+    await until(() => settingsDialog()?.open === true);
+    expect(screen.getByText(/was invalid/i)).toBeTruthy();
+    await flush();
+    expect(saveCalls()).toBe(0);
+
+    await fireEvent.click(screen.getByRole("button", { name: "CLOSE" }));
+    await until(() => settingsDialog()?.open !== true);
+    await fireEvent.click(screen.getByRole("button", { name: "SETTINGS" }));
+    await until(() => settingsDialog()?.open === true);
+    expect(screen.queryByText(/was invalid/i)).toBeNull();
+    await flush();
+    expect(saveCalls()).toBe(0);
+
+    await fireEvent.click(screen.getByRole("button", { name: "SAVE" }));
+    await until(() => saveCalls() === 1);
+    expect(invoke).toHaveBeenLastCalledWith("save_settings", {
+      settings: { ...DEFAULT_SETTINGS, corrupt_recovered: false },
+    });
+  });
+
+  it("keeps SETTINGS disabled until the settings have loaded", async () => {
+    let finishLoad: (settings: Settings) => void = () => {};
+
+    invoke.mockImplementation((command: string) => {
+      switch (command) {
+        case "categories":
+          return Promise.resolve(categories);
+        case "get_settings":
+          return new Promise<Settings>((resolve) => {
+            finishLoad = resolve;
+          });
+        case "scan_bin_timeout":
+          return Promise.resolve(undefined);
+        default:
+          throw new Error(`unexpected command: ${command}`);
+      }
+    });
+
+    render(App);
+    await until(() => screen.queryByText("3 LOCATIONS") !== null);
+
+    const idleSettings = () =>
+      screen.getByRole("button", { name: "SETTINGS" }) as HTMLButtonElement;
+    expect(idleSettings().disabled).toBe(true);
+    expect(settingsDialog()?.open).not.toBe(true);
+
+    finishLoad({ ...DEFAULT_SETTINGS });
+    await until(() => idleSettings().disabled === false);
+
+    await fireEvent.click(idleSettings());
+    await until(() => settingsDialog()?.open === true);
+  });
+
+  it("seeds a saved dry-run default from the results screen before a clean starts", async () => {
+    invoke.mockImplementation((command: string) => {
+      switch (command) {
+        case "categories":
+          return Promise.resolve(categories);
+        case "get_settings":
+          return Promise.resolve({ ...DEFAULT_SETTINGS });
+        case "save_settings":
+          return Promise.resolve(undefined);
+        case "scan":
+          return Promise.resolve(scanResult());
+        case "scan_bin_timeout":
+          return Promise.resolve(undefined);
+        case "clean":
+          return new Promise<CleanResult>(() => {});
+        default:
+          throw new Error(`unexpected command: ${command}`);
+      }
+    });
+
+    render(App);
+    await until(() => screen.queryByText("3 LOCATIONS") !== null);
+    await fireEvent.click(
+      screen.getByRole("button", { name: "Scan for reclaimable space" }),
+    );
+    await until(() => binCheckbox() !== null);
+
+    // Save DRY RUN BY DEFAULT without touching the results switch.
+    await fireEvent.click(screen.getByRole("button", { name: "SETTINGS" }));
+    await until(() => settingsDialog()?.open === true);
+    await fireEvent.click(
+      screen.getByRole("checkbox", { name: /dry run by default/i }),
+    );
+    await fireEvent.click(screen.getByRole("button", { name: "SAVE" }));
+    await until(() => settingsDialog()?.open !== true);
+
+    const dryLabel = () =>
+      screen
+        .getByRole("checkbox", { name: "DRY RUN" })
+        .closest("label") as HTMLLabelElement;
+    await until(() => dryLabel().classList.contains("on"));
+
+    await fireEvent.click(screen.getByRole("button", { name: /^preview/i }));
+    await until(
+      () =>
+        screen.queryByRole("button", { name: /run preview/i }) !== null,
+    );
+    await fireEvent.click(
+      screen.getByRole("button", { name: /run preview/i }),
+    );
+    await until(() =>
+      invoke.mock.calls.some(([command]) => command === "clean"),
+    );
+
+    const call = invoke.mock.calls.find(([command]) => command === "clean");
+    const request = (call?.[1] as { request: CleanRequest }).request;
+    expect(request.dry_run).toBe(true);
+    expect(request.confirmed).toBe(false);
+  });
+
+  it("does not let a delayed settings read relabel a clean that already started", async () => {
+    let finishLoad: (settings: Settings) => void = () => {};
+
+    invoke.mockImplementation((command: string) => {
+      switch (command) {
+        case "categories":
+          return Promise.resolve(categories);
+        case "get_settings":
+          return new Promise<Settings>((resolve) => {
+            finishLoad = resolve;
+          });
+        case "scan":
+          return Promise.resolve(scanResult());
+        case "scan_bin_timeout":
+          return Promise.resolve(undefined);
+        case "clean":
+          return new Promise<CleanResult>(() => {});
+        default:
+          throw new Error(`unexpected command: ${command}`);
+      }
+    });
+
+    render(App);
+    await until(() => screen.queryByText("3 LOCATIONS") !== null);
+    await fireEvent.click(
+      screen.getByRole("button", { name: "Scan for reclaimable space" }),
+    );
+    await until(() => binCheckbox() !== null);
+
+    await fireEvent.click(screen.getByRole("button", { name: /^free/i }));
+    await until(
+      () =>
+        screen.queryByRole("button", {
+          name: /move to recycle bin/i,
+        }) !== null,
+    );
+    await fireEvent.click(
+      screen.getByRole("button", { name: /move to recycle bin/i }),
+    );
+    const state = () =>
+      document.querySelector(".head .state")?.textContent?.trim() ?? "";
+    await until(() => state() === "cleaning");
+
+    // The read arrives late, after the real clean started.
+    finishLoad({ ...DEFAULT_SETTINGS, dry_run_default: true });
+    await flush();
+    await flush();
+
+    expect(state()).toBe("cleaning");
+    expect(screen.queryByText("PREVIEWING")).toBeNull();
+  });
+
+  it("does not relabel a running clean when a settings save lands", async () => {
+    let finishSave = () => {};
+    let finishClean: (result: CleanResult) => void = () => {};
+
+    invoke.mockImplementation((command: string) => {
+      switch (command) {
+        case "categories":
+          return Promise.resolve(categories);
+        case "get_settings":
+          return Promise.resolve({ ...DEFAULT_SETTINGS });
+        case "save_settings":
+          return new Promise<void>((resolve) => {
+            finishSave = resolve;
+          });
+        case "scan":
+          return Promise.resolve(scanResult());
+        case "scan_bin_timeout":
+          return Promise.resolve(undefined);
+        case "clean":
+          return new Promise<CleanResult>((resolve) => {
+            finishClean = resolve;
+          });
+        default:
+          throw new Error(`unexpected command: ${command}`);
+      }
+    });
+
+    render(App);
+    await until(() => screen.queryByText("3 LOCATIONS") !== null);
+    await fireEvent.click(
+      screen.getByRole("button", { name: "Scan for reclaimable space" }),
+    );
+    await until(() => binCheckbox() !== null);
+
+    // Start a settings save, then start a real clean before it completes.
+    await fireEvent.click(screen.getByRole("button", { name: "SETTINGS" }));
+    await until(() => settingsDialog()?.open === true);
+    await fireEvent.click(
+      screen.getByRole("checkbox", { name: /dry run by default/i }),
+    );
+    await fireEvent.click(screen.getByRole("button", { name: "SAVE" }));
+    await until(() =>
+      invoke.mock.calls.some(([command]) => command === "save_settings"),
+    );
+
+    await fireEvent.click(screen.getByRole("button", { name: /^free/i }));
+    await until(
+      () =>
+        screen.queryByRole("button", {
+          name: /move to recycle bin/i,
+        }) !== null,
+    );
+    await fireEvent.click(
+      screen.getByRole("button", { name: /move to recycle bin/i }),
+    );
+    const state = () =>
+      document.querySelector(".head .state")?.textContent?.trim() ?? "";
+    await until(() => state() === "cleaning");
+
+    finishSave();
+    await flush();
+
+    expect(state()).toBe("cleaning");
+    expect(screen.queryByText("PREVIEWING")).toBeNull();
+    finishClean(cleanResult());
   });
 });

@@ -177,8 +177,10 @@ jobs:
             needs no administrator rights and shows no UAC prompt. It adds a Start
             Menu shortcut and an uninstaller, and running a newer setup upgrades the
             existing installation in place. Logs in `%LOCALAPPDATA%\Void\logs` and
-            `settings.json` stay put on upgrade and after a normal uninstall; the
-            uninstaller removes them only if you tick "Delete app data".
+            `settings.json` stay put on upgrade and after a normal uninstall. With
+            "Delete app data" ticked, the uninstaller removes the settings, the logs,
+            and any leftover temporary settings files, then removes the folder only
+            when nothing else remains in it.
 
             **Portable:** download `${{ needs.build.outputs.zip_name }}`, extract it,
             and run `Void.exe`. No installer or administrator rights are needed.

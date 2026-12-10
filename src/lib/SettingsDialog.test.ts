@@ -17,8 +17,8 @@ async function renderDialog(overrides: Partial<Settings> = {}) {
     props: {
       open: true,
       settings: settings(overrides),
+      ready: true,
       onSave: saveSettings,
-      onRecover: saveSettings,
       onClose: () => {},
       onClosed: () => {},
     },
@@ -113,30 +113,106 @@ describe("SettingsDialog", () => {
     );
   });
 
-  it("shows the corrupt notice once, persists the cleared flag on open, and not on reopen", async () => {
+  it("shows the corrupt notice once per session without writing on open, and SAVE clears the flag", async () => {
     const view = await renderDialog({ corrupt_recovered: true });
-    expect(screen.getByText(/was corrupt/i)).toBeTruthy();
-
-    await vi.waitFor(() =>
-      expect(invoke).toHaveBeenCalledWith("save_settings", {
-        settings: settings({ corrupt_recovered: false }),
-      }),
-    );
-
-    // The parent applies the persisted settings; the notice stays for this
-    // session.
-    await view.rerender({ settings: settings({ corrupt_recovered: false }) });
-    expect(screen.getByText(/was corrupt/i)).toBeTruthy();
+    expect(screen.getByText(/was invalid/i)).toBeTruthy();
+    expect(invoke).not.toHaveBeenCalled();
 
     await view.rerender({ open: false });
     await vi.waitFor(() =>
       expect(document.querySelector("dialog")?.open).toBe(false),
     );
 
+    // The flag is still on disk, so the repeat open is suppressed in memory.
     await view.rerender({ open: true });
     await vi.waitFor(() =>
       expect(document.querySelector("dialog")?.open).toBe(true),
     );
-    expect(screen.queryByText(/was corrupt/i)).toBeNull();
+    expect(screen.queryByText(/was invalid/i)).toBeNull();
+    expect(invoke).not.toHaveBeenCalled();
+
+    await fireEvent.click(screen.getByRole("button", { name: "SAVE" }));
+    await vi.waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("save_settings", {
+        settings: settings({ corrupt_recovered: false }),
+      }),
+    );
+  });
+
+  it("disables SAVE while the write is in flight and ignores a second click", async () => {
+    let finishSave = () => {};
+    const onSave = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          finishSave = resolve;
+        }),
+    );
+
+    render(SettingsDialog, {
+      props: {
+        open: true,
+        settings: settings(),
+        ready: true,
+        onSave,
+        onClose: () => {},
+        onClosed: () => {},
+      },
+    });
+    await vi.waitFor(() =>
+      expect(document.querySelector("dialog")?.open).toBe(true),
+    );
+
+    const save = screen.getByRole("button", {
+      name: "SAVE",
+    }) as HTMLButtonElement;
+    await fireEvent.click(save);
+    await vi.waitFor(() => expect(save.disabled).toBe(true));
+    expect(save.getAttribute("aria-busy")).toBe("true");
+
+    await fireEvent.click(save);
+    expect(onSave).toHaveBeenCalledTimes(1);
+
+    finishSave();
+    await vi.waitFor(() => expect(save.disabled).toBe(false));
+  });
+
+  it("keeps the dialog open while a save is in flight", async () => {
+    let finishSave = () => {};
+    const onSave = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          finishSave = resolve;
+        }),
+    );
+    const onClose = vi.fn();
+
+    render(SettingsDialog, {
+      props: {
+        open: true,
+        settings: settings(),
+        ready: true,
+        onSave,
+        onClose,
+        onClosed: () => {},
+      },
+    });
+    await vi.waitFor(() =>
+      expect(document.querySelector("dialog")?.open).toBe(true),
+    );
+
+    const close = screen.getByRole("button", {
+      name: "CLOSE",
+    }) as HTMLButtonElement;
+    await fireEvent.click(screen.getByRole("button", { name: "SAVE" }));
+    await vi.waitFor(() => expect(close.disabled).toBe(true));
+
+    const dialog = document.querySelector("dialog") as HTMLDialogElement;
+    await fireEvent(dialog, new Event("cancel", { cancelable: true }));
+    expect(onClose).not.toHaveBeenCalled();
+
+    finishSave();
+    await vi.waitFor(() => expect(close.disabled).toBe(false));
+    await fireEvent.click(close);
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 });

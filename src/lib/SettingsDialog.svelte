@@ -5,9 +5,9 @@
   interface Props {
     open: boolean;
     settings: Settings;
+    ready: boolean;
     error?: string;
     onSave: (settings: Settings) => void | Promise<void>;
-    onRecover: (settings: Settings) => void | Promise<void>;
     onClose: () => void;
     onClosed: () => void;
   }
@@ -15,9 +15,9 @@
   let {
     open,
     settings,
+    ready,
     error = "",
     onSave,
-    onRecover,
     onClose,
     onClosed,
   }: Props = $props();
@@ -29,8 +29,10 @@
     DEFAULT_SETTINGS.log_retention_days,
   );
   let noticeVisible = $state(false);
+  let saving = $state(false);
   let wasOpen = false;
-  let recoveryAttempted = false;
+  /** One notice per session: the flag on disk is only cleared by a save. */
+  let noticeShown = false;
 
   const MIN_RETENTION_DAYS = 1;
   const MAX_RETENTION_DAYS = 365;
@@ -46,24 +48,15 @@
   }
 
   $effect(() => {
-    const shouldOpen = open;
+    // Nothing is seeded or shown before the real values arrive.
+    const shouldOpen = open && ready;
     if (shouldOpen && !wasOpen) {
       dryRun = settings.dry_run_default;
       retention = settings.log_retention_days;
-      noticeVisible = settings.corrupt_recovered;
-      recoveryAttempted = false;
-    }
-
-    // Persist the cleared flag as soon as the notice is displayed, so closing
-    // with Escape cannot repeat it on the next open. The notice itself stays
-    // visible for this session.
-    if (shouldOpen && settings.corrupt_recovered && !recoveryAttempted) {
-      recoveryAttempted = true;
-      noticeVisible = true;
-      const cleared = { ...settings, corrupt_recovered: false };
-      void Promise.resolve(onRecover(cleared)).catch(() => {
-        // The parent reports a failed save; the notice stays for this session.
-      });
+      // Opening the dialog never writes. The notice is shown once per
+      // session, and the flag stays on disk until SAVE clears it.
+      noticeVisible = settings.corrupt_recovered && !noticeShown;
+      noticeShown = noticeShown || noticeVisible;
     }
 
     wasOpen = shouldOpen;
@@ -81,7 +74,12 @@
   });
 
   function handleCancel(event: Event) {
+    // Escape must not close the dialog while a save is in flight, so a late
+    // write error stays visible.
     event.preventDefault();
+    if (saving) {
+      return;
+    }
     onClose();
   }
 
@@ -90,6 +88,10 @@
   }
 
   async function save() {
+    if (saving || !ready) {
+      return;
+    }
+    saving = true;
     const days = clampRetention(retention);
     retention = days;
     try {
@@ -102,7 +104,9 @@
       // A manual save also clears the one-time notice.
       noticeVisible = false;
     } catch {
-      // The parent shows the error and keeps the dialog open.
+      // The parent shows the write error and keeps the dialog open.
+    } finally {
+      saving = false;
     }
   }
 </script>
@@ -117,8 +121,7 @@
 
   {#if noticeVisible}
     <p class="notice" role="status">
-      settings.json was corrupt and has been reset to defaults. The previous
-      file could not be read.
+      settings.json was invalid and has been reset to defaults.
     </p>
   {/if}
 
@@ -160,8 +163,21 @@
   <p class="note">Russian arrives in v1.2.</p>
 
   <div class="actions">
-    <button class="secondary" type="button" onclick={onClose}>CLOSE</button>
-    <button class="confirm" type="button" onclick={save}>SAVE</button>
+    <button
+      class="secondary"
+      type="button"
+      disabled={saving}
+      onclick={onClose}>CLOSE</button
+    >
+    <button
+      class="confirm"
+      type="button"
+      disabled={saving || !ready}
+      aria-busy={saving}
+      onclick={save}
+    >
+      SAVE
+    </button>
   </div>
 </dialog>
 
@@ -204,7 +220,8 @@
   }
 
   .notice {
-    color: var(--accent);
+    padding-left: 8px;
+    border-left: 2px solid var(--accent);
   }
 
   .error {
@@ -319,12 +336,18 @@
     border: 1px solid var(--line-control);
   }
 
-  .secondary:hover {
+  .secondary:not(:disabled):hover {
     background: rgba(255, 255, 255, 0.06);
   }
 
-  .secondary:active {
+  .secondary:not(:disabled):active {
     background: rgba(255, 255, 255, 0.09);
+  }
+
+  .secondary:disabled {
+    color: var(--ink-35);
+    background: transparent;
+    cursor: default;
   }
 
   .confirm {
@@ -333,14 +356,21 @@
     border: 1px solid var(--accent);
   }
 
-  .confirm:hover {
+  .confirm:not(:disabled):hover {
     background: #ff7ba1;
     border-color: #ff7ba1;
   }
 
-  .confirm:active {
+  .confirm:not(:disabled):active {
     background: #ff4a7d;
     border-color: #ff4a7d;
+  }
+
+  .confirm:disabled {
+    color: var(--ink-45);
+    background: rgba(255, 255, 255, 0.05);
+    border-color: var(--line);
+    cursor: default;
   }
 
   .secondary:focus-visible,

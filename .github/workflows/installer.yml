@@ -2,16 +2,25 @@ name: Installer
 
 "on":
   workflow_dispatch:
-  pull_request:
-    paths:
+  push:
+    branches:
+      - main
+    paths: &paths
       - "src-tauri/tauri.conf.json"
       - "src-tauri/nsis/**"
+      - "src-tauri/src/**"
       - "src-tauri/Cargo.toml"
       - "src-tauri/Cargo.lock"
+      - "src/**"
+      - "index.html"
+      - "vite.config.ts"
+      - "svelte.config.js"
       - "package.json"
       - "package-lock.json"
       - ".github/workflows/installer.yml"
       - ".github/workflows/release.yml"
+  pull_request:
+    paths: *paths
 
 permissions:
   contents: read

@@ -26,6 +26,7 @@
     errorText: string;
     locationCount: number;
     dryRun: boolean;
+    settingsReady: boolean;
     cleanResult: CleanResult | null;
     cleanProgress: CleanProgress | null;
     cleanError: string;
@@ -53,6 +54,7 @@
     errorText,
     locationCount,
     dryRun,
+    settingsReady,
     cleanResult,
     cleanProgress,
     cleanError,
@@ -612,6 +614,7 @@
     <div class="head-inner">
       <h1 class="wordmark" aria-label="Void">V<span class="wordmark-dim">O</span>ID</h1>
       <span class="locations">· {locationCount} locations</span>
+      <span class="spacer" aria-hidden="true"></span>
       {#if phase === "results"}
         <label class="dry" class:on={dryRun}>
           <span class="dry-text">DRY RUN</span>
@@ -625,7 +628,12 @@
       {:else if phase === "scanning" || phase === "cleaning"}
         <span class="state">{headerState}</span>
       {/if}
-      <button class="settings" type="button" onclick={onOpenSettings}>
+      <button
+        class="settings"
+        type="button"
+        disabled={!settingsReady || phase === "cleaning"}
+        onclick={onOpenSettings}
+      >
         SETTINGS
       </button>
     </div>
@@ -943,15 +951,18 @@
   }
 
   .state {
-    margin-left: auto;
     font-size: 11px;
     line-height: 14px;
     letter-spacing: 0.08em;
     color: var(--accent);
   }
 
+  /* The header always right-aligns SETTINGS, whatever the phase renders. */
+  .spacer {
+    flex: 1;
+  }
+
   .dry {
-    margin-left: auto;
     display: flex;
     align-items: center;
     gap: 10px;
@@ -1023,8 +1034,13 @@
     cursor: pointer;
   }
 
-  .settings:hover {
+  .settings:not(:disabled):hover {
     color: var(--ink-80);
+  }
+
+  .settings:disabled {
+    color: var(--ink-35);
+    cursor: default;
   }
 
   .settings:focus-visible {

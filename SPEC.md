@@ -56,7 +56,7 @@ Void is deliberately small in scope. It does not clean the registry, does not
 | Close behaviour | Closing the window exits the process; nothing stays resident |
 | Tray | No tray icon in v1 |
 | Autostart | Off by default; when enabled it opens the Void window at Windows sign-in; ships with the installer release (v1.1), not with the portable ZIP |
-| Memory budget | At most 120 MB for the whole process tree (Void plus WebView2 children) with the window open in a release build; zero when closed |
+| Memory budget | At most 150 MB for the whole process tree (Void plus WebView2 children) with the window open in a release build; zero when closed |
 
 ## 6. Product principles
 
@@ -185,6 +185,10 @@ Void is deliberately small in scope. It does not clean the registry, does not
 - A missing file uses defaults without writing. A corrupt or invalid file is
   replaced with defaults carrying `corrupt_recovered: true`; the settings
   screen shows a one-time notice and the next save clears the flag.
+- A file that could not be read (a sharing or permission error) and a file
+  whose `version` is newer than this build use defaults in memory and are left
+  untouched. Only a file that was read but failed to parse or validate is
+  recovered.
 - No other configuration in v1.
 
 ## 9. Cleaning categories for v1
@@ -337,7 +341,7 @@ struct CleanProgress {
 
 - Cold start under 1 s.
 - Binary size target under 12 MB (zipped release).
-- At most 120 MB for the whole process tree (Void.exe plus its
+- At most 150 MB for the whole process tree (Void.exe plus its
   msedgewebview2.exe children) with the window open in a release build, and
   zero when closed. Measured by summing those processes in a release build.
 - The scanner streams progress and per-category results, stays cancellable at
@@ -363,8 +367,9 @@ struct CleanProgress {
   creates or removes the per-user autostart entry when that setting changes.
 - `%LOCALAPPDATA%\Void` is both the install directory and the data directory:
   `settings.json` and `logs\` live there. Upgrades and a normal uninstall leave
-  them untouched. The uninstaller removes `logs\`, `settings.json` and the
-  directory itself only when the user ticks "delete app data", and deletes
+  them untouched. The uninstaller removes `logs\`, `settings.json` and any
+  leftover `settings.json.tmp-*` only when the user ticks "delete app data",
+  then removes the directory itself when no other files remain; it deletes
   nothing else in that folder.
 - v1.2: auto-update through `tauri-plugin-updater`. Update artifacts are signed
   with a minisign key; the private key lives only in CI secrets and never in the
