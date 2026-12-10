@@ -10,14 +10,18 @@ export const DEFAULT_CATEGORY_COUNT = 10;
 export interface Settings {
   version: number;
   dry_run_default: boolean;
+  permanent_delete_regenerable: boolean;
+  permanent_delete_ack: boolean;
   log_retention_days: number;
   language: "en";
   corrupt_recovered: boolean;
 }
 
 export const DEFAULT_SETTINGS: Settings = {
-  version: 1,
+  version: 2,
   dry_run_default: false,
+  permanent_delete_regenerable: true,
+  permanent_delete_ack: false,
   log_retention_days: 30,
   language: "en",
   corrupt_recovered: false,
@@ -48,6 +52,8 @@ export interface CategoryInfo {
   description: string;
   risk: Risk;
   default_selected: boolean;
+  /** Files here may be permanently deleted instead of recycled. */
+  permanent_safe: boolean;
 }
 
 export interface ScanItem {
@@ -90,6 +96,8 @@ export interface CleanRequest {
   category_ids: string[];
   dry_run: boolean;
   confirmed: boolean;
+  /** The UI's belief; the backend ANDs it with the settings file. */
+  permanent_delete_regenerable: boolean;
 }
 
 export interface CleanCategoryResult {
@@ -101,6 +109,10 @@ export interface CleanCategoryResult {
   permanent_deleted: number;
   skipped: number;
   bytes_moved: number;
+  /** Bytes of every permanent deletion; never included in `bytes_moved`. */
+  bytes_permanent: number;
+  /** The category used the permanent path because the setting asked for it. */
+  permanent_by_setting: boolean;
   permanent: boolean;
   errors: string[];
 }

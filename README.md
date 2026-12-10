@@ -6,7 +6,7 @@
 
 <p align="center">
   A fast, safe, user-space Windows disk cleaner: no admin, no telemetry,
-  and normal cleans move files to the Recycle Bin.
+  and cleaned files normally go to the Recycle Bin.
 </p>
 
 <p align="center">
@@ -22,7 +22,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/demo.gif" width="900" alt="Void: scan, toggle dry run, preview the confirmation dialog and see the would-move summary">
+  <img src="docs/demo.gif" width="900" alt="Void: scan, toggle dry run, preview the confirmation dialog and see the dry-run summary">
 </p>
 
 <p align="center">
@@ -36,14 +36,15 @@
 - Scans ten fixed user-space locations: temporary files, error reports, crash dumps, browser caches, chat and package caches, the Recycle Bin and thumbnails.
 - Shows the real size, file count, skipped items and read errors for every category.
 - Dry run counts what would move or be destroyed without writing, deleting or creating a log.
-- Moves confirmed files to the Recycle Bin and writes one log per real clean. The Recycle Bin category is permanently destructive.
+- Recycles most confirmed files and writes one log per real clean. The Recycle Bin category is permanently destructive.
+- **v1.1:** regenerable categories (browser, chat and package caches, thumbnails, error reports, crash dumps) are deleted permanently instead of filling the bin, after a one-time warning. The **PERMANENT DELETE** toggle in Settings turns that off; temporary files and the Recycle Bin keep their behaviour. Published 1.0.x releases recycle everything except the Recycle Bin category.
 
 ## Screenshots
 
 | Results | Confirmation | Dry run |
 | --- | --- | --- |
-| <a href="docs/screenshots/results.png"><img src="docs/screenshots/results.png" width="300" alt="Void scan results with real sizes and file counts"></a> | <a href="docs/screenshots/dialog.png"><img src="docs/screenshots/dialog.png" width="300" alt="Void confirmation dialog"></a> | <a href="docs/screenshots/dry-run.png"><img src="docs/screenshots/dry-run.png" width="300" alt="Void dry-run summary showing WOULD MOVE"></a> |
-| Real sizes, file counts, skips and read errors. | Nothing is moved until you confirm; the Recycle Bin caveat is shown. | `WOULD MOVE`: the app counts what would happen and deletes nothing. |
+| <a href="docs/screenshots/results.png"><img src="docs/screenshots/results.png" width="300" alt="Void scan results with real sizes and file counts"></a> | <a href="docs/screenshots/dialog.png"><img src="docs/screenshots/dialog.png" width="300" alt="Void confirmation dialog"></a> | <a href="docs/screenshots/dry-run.png"><img src="docs/screenshots/dry-run.png" width="300" alt="Void dry-run summary"></a> |
+| Real sizes, file counts, skips and read errors. | Nothing is deleted until you confirm; the permanent-delete caveat is shown. | `WOULD MOVE` or `WOULD DELETE`: the app counts what would happen and deletes nothing. |
 
 <p align="center">
   <picture>
@@ -90,8 +91,8 @@ There is no auto-update yet: download a newer release and either run its setup o
 ## Safety
 
 - Fixed whitelist of ten user-space locations. Personal folders and Windows system paths are never touched.
-- Normal cleans move files to the Recycle Bin; they stay recoverable until the bin is emptied.
-- For normal categories, permanent deletion happens only when the Recycle Bin cannot hold a file, and Void always reports it as permanent.
+- Temporary files go to the Recycle Bin and stay recoverable. In v1.1, regenerable categories (browser, chat and package caches, thumbnails, error reports, crash dumps) are deleted permanently instead, after a one-time warning; the **PERMANENT DELETE** setting turns that off. Published 1.0.x releases recycle everything except the Recycle Bin category.
+- For recycled categories, permanent deletion happens only when the Recycle Bin cannot hold a file, and Void always reports it as permanent.
 - The Recycle Bin category is permanently destructive and cannot be combined with other categories.
 - No administrator rights, no UAC prompt, no telemetry and no network access at runtime.
 - Dry runs never write, delete or create a log.
@@ -106,7 +107,7 @@ There is no auto-update yet: download a newer release and either run its setup o
 
 **Is it safe?**
 
-Void scans a fixed whitelist. Normal cleans move files to the Recycle Bin; for a normal category, permanent deletion only happens when the bin cannot hold a file, and is reported. The Recycle Bin category is permanently destructive.
+Void scans a fixed whitelist. Temporary files and the Recycle Bin category keep their behaviour: temporary files are recycled, the bin is emptied permanently. In v1.1, regenerable categories (browser, chat and package caches, thumbnails, error reports, crash dumps) are deleted permanently by default, after a one-time warning; the **PERMANENT DELETE** setting turns that off. For recycled categories, permanent deletion only happens when the bin cannot hold a file, and is reported.
 
 **Which Windows versions does it support, and do I need admin?**
 
@@ -124,7 +125,7 @@ No. Void has no telemetry and makes no network calls at runtime.
 
 A real clean writes one log per run to `%LOCALAPPDATA%\Void\logs`; logs older than the retention setting (30 days by default) are recycled. Dry runs create no log. A Recycle Bin probe slower than 5 s appends a NOTE to `scan.log` in the same directory.
 
-**How do I change the dry-run default or log retention?**
+**How do I change the dry-run default, permanent delete or log retention?**
 
 Version 1.1 adds a settings screen for these; they are stored in `%LOCALAPPDATA%\Void\settings.json`. The published 1.0.3 release does not include the screen.
 

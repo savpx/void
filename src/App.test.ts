@@ -40,6 +40,7 @@ const categories: CategoryInfo[] = [
     description: "Temporary files of the current user",
     risk: "safe",
     default_selected: true,
+    permanent_safe: false,
   },
   {
     id: "chrome_cache",
@@ -47,6 +48,7 @@ const categories: CategoryInfo[] = [
     description: "Chrome web cache",
     risk: "safe",
     default_selected: true,
+    permanent_safe: true,
   },
   {
     id: "recycle_bin",
@@ -54,6 +56,7 @@ const categories: CategoryInfo[] = [
     description: "Everything in the Recycle Bin",
     risk: "caution",
     default_selected: false,
+    permanent_safe: false,
   },
 ];
 
@@ -156,6 +159,24 @@ function settingsDialog(): HTMLDialogElement | null {
   return document.querySelector(
     'dialog[aria-labelledby="settings-dialog-title"]',
   );
+}
+
+function warningDialog(): HTMLDialogElement | null {
+  return document.querySelector(
+    'dialog[aria-labelledby="permanent-warning-title"]',
+  );
+}
+
+function cleanDialog(): HTMLDialogElement | null {
+  return document.querySelector(
+    'dialog[aria-labelledby="clean-dialog-title"]',
+  );
+}
+
+function understand(): HTMLButtonElement | null {
+  return screen.queryByRole("button", {
+    name: /i understand/i,
+  }) as HTMLButtonElement | null;
 }
 
 function startupSwitch(): HTMLInputElement {
@@ -445,7 +466,7 @@ describe("App scan timeout", () => {
     expect(request.confirmed).toBe(false);
   });
 
-  it("does not let a delayed settings read relabel a clean that already started", async () => {
+  it("waits for the settings read and never resets the loaded values", async () => {
     let finishLoad: (settings: Settings) => void = () => {};
 
     invoke.mockImplementation((command: string) => {
@@ -460,6 +481,8 @@ describe("App scan timeout", () => {
           });
         case "scan":
           return Promise.resolve(scanResult());
+        case "save_settings":
+          return Promise.resolve(undefined);
         case "scan_bin_timeout":
           return Promise.resolve(undefined);
         case "clean":
@@ -476,27 +499,45 @@ describe("App scan timeout", () => {
     );
     await until(() => binCheckbox() !== null);
 
-    await fireEvent.click(screen.getByRole("button", { name: /^free/i }));
-    await until(
-      () =>
-        screen.queryByRole("button", {
-          name: /move to recycle bin/i,
-        }) !== null,
-    );
-    await fireEvent.click(
-      screen.getByRole("button", { name: /move to recycle bin/i }),
-    );
-    const state = () =>
-      document.querySelector(".head .state")?.textContent?.trim() ?? "";
-    await until(() => state() === "cleaning");
+    // The settings read is pending: cleaning is unavailable, so no clean can
+    // start with a mode the app cannot confirm.
+    const primary = () =>
+      screen.getByRole("button", {
+        name: /^(free|preview)/i,
+      }) as HTMLButtonElement;
+    expect(primary().disabled).toBe(true);
+    await fireEvent.click(primary());
+    expect(cleanDialog()?.open).not.toBe(true);
 
-    // The read arrives late, after the real clean started.
-    finishLoad({ ...DEFAULT_SETTINGS, dry_run_default: true });
-    await flush();
-    await flush();
+    // The real values arrive late and are used as they are, not replaced by
+    // defaults.
+    finishLoad({
+      ...DEFAULT_SETTINGS,
+      dry_run_default: true,
+      permanent_delete_regenerable: false,
+      permanent_delete_ack: true,
+      log_retention_days: 90,
+    });
+    await until(() => primary().disabled === false);
+    expect(
+      screen
+        .getByRole("checkbox", { name: "DRY RUN" })
+        .closest("label")
+        ?.classList.contains("on"),
+    ).toBe(true);
 
-    expect(state()).toBe("cleaning");
-    expect(screen.queryByText("PREVIEWING")).toBeNull();
+    await fireEvent.click(screen.getByRole("button", { name: "SETTINGS" }));
+    await until(() => settingsDialog()?.open === true);
+    expect(
+      (screen.getByLabelText(/keep logs/i) as HTMLInputElement).value,
+    ).toBe("90");
+    expect(
+      (
+        screen.getByRole("checkbox", {
+          name: /permanent delete/i,
+        }) as HTMLInputElement
+      ).checked,
+    ).toBe(false);
   });
 
   it("does not relabel a running clean when a settings save lands", async () => {
@@ -510,7 +551,10 @@ describe("App scan timeout", () => {
         case "autostart_status":
           return Promise.resolve({ ...DEFAULT_AUTOSTART });
         case "get_settings":
-          return Promise.resolve({ ...DEFAULT_SETTINGS });
+          return Promise.resolve({
+            ...DEFAULT_SETTINGS,
+            permanent_delete_ack: true,
+          });
         case "save_settings":
           return new Promise<void>((resolve) => {
             finishSave = resolve;
@@ -550,12 +594,10 @@ describe("App scan timeout", () => {
     await until(
       () =>
         screen.queryByRole("button", {
-          name: /move to recycle bin/i,
+          name: /^delete$/i,
         }) !== null,
     );
-    await fireEvent.click(
-      screen.getByRole("button", { name: /move to recycle bin/i }),
-    );
+    await fireEvent.click(screen.getByRole("button", { name: /^delete$/i }));
     const state = () =>
       document.querySelector(".head .state")?.textContent?.trim() ?? "";
     await until(() => state() === "cleaning");
@@ -756,5 +798,410 @@ describe("App scan timeout", () => {
     await until(() => startup.checked === false);
     expect(screen.queryByText("Saving...")).toBeNull();
     expect(screen.getByText("Off")).toBeTruthy();
+  });
+
+  /** The standard scan mock with an explicit acknowledgement state. */
+  function mockCleanRun(
+    settings: Partial<Settings>,
+    overrides: Record<string, () => Promise<unknown>> = {},
+  ) {
+    // The command layer is stateful: the ack and a save change what the next
+    // read returns, which is exactly what the UI must follow.
+    let stored: Settings = { ...DEFAULT_SETTINGS, ...settings };
+    invoke.mockImplementation((command: string, args?: unknown) => {
+      if (overrides[command]) {
+        return overrides[command]();
+      }
+      switch (command) {
+        case "categories":
+          return Promise.resolve(categories);
+        case "autostart_status":
+          return Promise.resolve({ ...DEFAULT_AUTOSTART });
+        case "get_settings":
+          return Promise.resolve(stored);
+        case "save_settings":
+          stored = (args as { settings: Settings }).settings;
+          return Promise.resolve(undefined);
+        case "acknowledge_permanent_delete":
+          stored = { ...stored, permanent_delete_ack: true };
+          return Promise.resolve(stored);
+        case "scan":
+          return Promise.resolve(scanResult());
+        case "scan_bin_timeout":
+          return Promise.resolve(undefined);
+        case "clean":
+          return new Promise<CleanResult>(() => {});
+        default:
+          throw new Error(`unexpected command: ${command}`);
+      }
+    });
+  }
+
+  async function scanToResults() {
+    render(App);
+    await until(() => screen.queryByText("3 LOCATIONS") !== null);
+    await fireEvent.click(
+      screen.getByRole("button", { name: "Scan for reclaimable space" }),
+    );
+    await until(() => binCheckbox() !== null);
+  }
+
+  it("warns once before the first permanent clean and saves the acknowledgement first", async () => {
+    mockCleanRun({});
+    await scanToResults();
+
+    await fireEvent.click(screen.getByRole("button", { name: /^free/i }));
+    await until(() => warningDialog()?.open === true);
+
+    expect(warningDialog()?.textContent).toContain("Delete permanently?");
+    expect(warningDialog()?.textContent).toContain("Chrome cache");
+    expect(warningDialog()?.textContent).not.toContain("Temporary files");
+    expect(cleanDialog()?.open).not.toBe(true);
+
+    await fireEvent.click(understand()!);
+    await until(() =>
+      invoke.mock.calls.some(
+        ([command]) => command === "acknowledge_permanent_delete",
+      ),
+    );
+
+    // The command takes no snapshot: it changes only the acknowledgement and
+    // returns the reloaded settings.
+    expect(
+      invoke.mock.calls.find(
+        ([command]) => command === "acknowledge_permanent_delete",
+      )?.[1],
+    ).toBeUndefined();
+    expect(
+      invoke.mock.calls.some(([command]) => command === "save_settings"),
+    ).toBe(false);
+
+    // The confirmation dialog opens only after the acknowledgement is stored.
+    await until(() => cleanDialog()?.open === true);
+    expect(warningDialog()?.open).toBe(false);
+
+    // Cancelling that dialog and pressing FREE again does not warn twice.
+    await fireEvent.click(
+      cleanDialog()!.querySelector<HTMLButtonElement>(".secondary")!,
+    );
+    await until(() => cleanDialog()?.open === false);
+    await fireEvent.click(screen.getByRole("button", { name: /^free/i }));
+    await until(() => cleanDialog()?.open === true);
+    expect(warningDialog()?.open).not.toBe(true);
+    expect(
+      invoke.mock.calls.filter(([command]) => command === "clean").length,
+    ).toBe(0);
+  });
+
+  it("does not warn again once the acknowledgement is stored", async () => {
+    mockCleanRun({ permanent_delete_ack: true });
+    await scanToResults();
+
+    await fireEvent.click(screen.getByRole("button", { name: /^free/i }));
+
+    await until(() => cleanDialog()?.open === true);
+    expect(warningDialog()?.open).not.toBe(true);
+  });
+
+  it("never shows the permanent warning for a dry run", async () => {
+    mockCleanRun({ dry_run_default: true });
+    await scanToResults();
+
+    await fireEvent.click(screen.getByRole("button", { name: /^preview/i }));
+
+    await until(() => cleanDialog()?.open === true);
+    expect(warningDialog()?.open).not.toBe(true);
+    expect(
+      cleanDialog()!.querySelector(".confirm")?.textContent,
+    ).toContain("RUN PREVIEW");
+  });
+
+  it("aborts the clean when the permanent warning is cancelled", async () => {
+    mockCleanRun({});
+    await scanToResults();
+
+    await fireEvent.click(screen.getByRole("button", { name: /^free/i }));
+    await until(() => warningDialog()?.open === true);
+    await fireEvent.click(
+      warningDialog()!.querySelector<HTMLButtonElement>(".secondary")!,
+    );
+
+    await until(() => warningDialog()?.open === false);
+    expect(cleanDialog()?.open).not.toBe(true);
+    expect(
+      invoke.mock.calls.some(([command]) => command === "clean"),
+    ).toBe(false);
+    expect(screen.getByRole("button", { name: /^free/i })).toBeTruthy();
+  });
+
+  it("does not start a clean when saving the acknowledgement fails", async () => {
+    mockCleanRun(
+      {},
+      {
+        acknowledge_permanent_delete: () =>
+          Promise.reject("could not save settings"),
+      },
+    );
+    await scanToResults();
+
+    await fireEvent.click(screen.getByRole("button", { name: /^free/i }));
+    await until(() => warningDialog()?.open === true);
+    await fireEvent.click(understand()!);
+
+    await until(
+      () => screen.queryByText("could not save settings") !== null,
+    );
+    expect(warningDialog()?.open).toBe(true);
+    expect(cleanDialog()?.open).not.toBe(true);
+    expect(
+      invoke.mock.calls.some(([command]) => command === "clean"),
+    ).toBe(false);
+  });
+
+  it("keeps the warning open when a deferred acknowledgement fails", async () => {
+    const ack = deferred<Settings>();
+    mockCleanRun({}, { acknowledge_permanent_delete: () => ack.promise });
+    await scanToResults();
+
+    await fireEvent.click(screen.getByRole("button", { name: /^free/i }));
+    await until(() => warningDialog()?.open === true);
+    await fireEvent.click(understand()!);
+    await until(() =>
+      screen.queryByRole("button", { name: /saving/i }) !== null,
+    );
+    expect(cleanDialog()?.open).not.toBe(true);
+
+    // The answer arrives after the click; nothing may start from it.
+    ack.reject("access denied");
+    await until(() => screen.queryByText("access denied") !== null);
+
+    expect(warningDialog()?.open).toBe(true);
+    expect(cleanDialog()?.open).not.toBe(true);
+    expect(
+      invoke.mock.calls.some(([command]) => command === "clean"),
+    ).toBe(false);
+    expect(
+      invoke.mock.calls.some(([command]) => command === "save_settings"),
+    ).toBe(false);
+    // The failure is focused, so a keyboard user lands on it.
+    expect(document.activeElement?.getAttribute("role")).toBe("alert");
+    expect(document.activeElement?.textContent).toContain("access denied");
+  });
+
+  it("lets the user cancel the warning while the acknowledgement is slow", async () => {
+    const ack = deferred<Settings>();
+    mockCleanRun({}, { acknowledge_permanent_delete: () => ack.promise });
+    await scanToResults();
+
+    await fireEvent.click(screen.getByRole("button", { name: /^free/i }));
+    await until(() => warningDialog()?.open === true);
+    await fireEvent.click(understand()!);
+    await until(() => screen.queryByText(/saving/i) !== null);
+
+    const cancel = warningDialog()!.querySelector<HTMLButtonElement>(
+      ".secondary",
+    )!;
+    expect(cancel.disabled).toBe(false);
+    await fireEvent.click(cancel);
+    await until(() => warningDialog()?.open === false);
+
+    // The late acknowledgement must not open the clean dialog.
+    ack.resolve({ ...DEFAULT_SETTINGS, permanent_delete_ack: true });
+    await flush();
+    await flush();
+    expect(cleanDialog()?.open).not.toBe(true);
+    expect(
+      invoke.mock.calls.some(([command]) => command === "clean"),
+    ).toBe(false);
+  });
+
+  it("cancels the slow acknowledgement with Escape", async () => {
+    const ack = deferred<Settings>();
+    mockCleanRun({}, { acknowledge_permanent_delete: () => ack.promise });
+    await scanToResults();
+
+    await fireEvent.click(screen.getByRole("button", { name: /^free/i }));
+    await until(() => warningDialog()?.open === true);
+    await fireEvent.click(understand()!);
+    await until(() => screen.queryByText(/saving/i) !== null);
+
+    await fireEvent(
+      warningDialog()!,
+      new Event("cancel", { cancelable: true }),
+    );
+    await until(() => warningDialog()?.open === false);
+    ack.resolve({ ...DEFAULT_SETTINGS, permanent_delete_ack: true });
+    await flush();
+    await flush();
+    expect(cleanDialog()?.open).not.toBe(true);
+  });
+
+  it("marks the warning as an alert dialog that describes its category list", async () => {
+    mockCleanRun({});
+    await scanToResults();
+
+    await fireEvent.click(screen.getByRole("button", { name: /^free/i }));
+    await until(() => warningDialog()?.open === true);
+
+    const dialog = warningDialog()!;
+    expect(dialog.getAttribute("role")).toBe("alertdialog");
+    const describedBy = dialog.getAttribute("aria-describedby") ?? "";
+    expect(describedBy).toContain("permanent-warning-body");
+    expect(describedBy).toContain("permanent-warning-categories");
+    expect(document.getElementById("permanent-warning-categories")).not.toBeNull();
+    expect(dialog.textContent).toContain("cannot be restored");
+  });
+
+  it("does not warn when no permanent category is selected", async () => {
+    mockCleanRun({});
+    await scanToResults();
+
+    await fireEvent.click(
+      screen.getByRole("checkbox", { name: "Chrome cache" }),
+    );
+    await fireEvent.click(screen.getByRole("button", { name: /^free/i }));
+
+    await until(() => cleanDialog()?.open === true);
+    expect(warningDialog()?.open).not.toBe(true);
+    expect(
+      cleanDialog()!.querySelector(".confirm")?.textContent,
+    ).toContain("MOVE TO RECYCLE BIN");
+  });
+
+  it("does not warn when the permanent setting is off", async () => {
+    // The backend reads an unreadable settings file as untrusted defaults,
+    // which keep permanent deletion off without failing the read.
+    mockCleanRun({ permanent_delete_regenerable: false });
+    await scanToResults();
+
+    await fireEvent.click(screen.getByRole("button", { name: /^free/i }));
+
+    await until(() => cleanDialog()?.open === true);
+    expect(warningDialog()?.open).not.toBe(true);
+    expect(cleanDialog()!.textContent).not.toContain("PERMANENT");
+    expect(screen.queryByText(/Settings could not be read/i)).toBeNull();
+  });
+
+  it("retries a failed settings read from the clean entry", async () => {
+    let reads = 0;
+    mockCleanRun(
+      {},
+      {
+        get_settings: () => {
+          reads += 1;
+          return reads === 1
+            ? Promise.reject("transient IPC failure")
+            : Promise.resolve({
+                ...DEFAULT_SETTINGS,
+                permanent_delete_ack: true,
+              });
+        },
+      },
+    );
+    await scanToResults();
+
+    await until(
+      () => screen.queryByText(/Settings could not be read/i) !== null,
+    );
+    await fireEvent.click(screen.getByRole("button", { name: /^free/i }));
+
+    await until(() => cleanDialog()?.open === true);
+    expect(screen.queryByText(/Settings could not be read/i)).toBeNull();
+    expect(warningDialog()?.open).not.toBe(true);
+    expect(reads).toBeGreaterThanOrEqual(2);
+  });
+
+  it("follows a settings change made on disk before confirming", async () => {
+    let reads = 0;
+    mockCleanRun(
+      { permanent_delete_ack: true },
+      {
+        get_settings: () => {
+          reads += 1;
+          // The second read is the one taken when FREE is pressed.
+          return Promise.resolve(
+            reads === 1
+              ? { ...DEFAULT_SETTINGS, permanent_delete_ack: true }
+              : {
+                  ...DEFAULT_SETTINGS,
+                  permanent_delete_ack: true,
+                  permanent_delete_regenerable: false,
+                },
+          );
+        },
+      },
+    );
+    await scanToResults();
+
+    await fireEvent.click(screen.getByRole("button", { name: /^free/i }));
+    await until(() => cleanDialog()?.open === true);
+
+    // The fresh read says the setting is off, so the dialog must not promise a
+    // permanent deletion the backend would not perform.
+    expect(cleanDialog()!.textContent).not.toContain("PERMANENT");
+    await fireEvent.click(
+      cleanDialog()!.querySelector<HTMLButtonElement>(".confirm")!,
+    );
+    await until(() =>
+      invoke.mock.calls.some(([command]) => command === "clean"),
+    );
+    const call = invoke.mock.calls.find(([command]) => command === "clean");
+    const request = (call?.[1] as { request: CleanRequest }).request;
+    expect(request.permanent_delete_regenerable).toBe(false);
+  });
+
+  it("blocks cleaning and shows an error when the settings read fails", async () => {
+    invoke.mockImplementation((command: string) => {
+      switch (command) {
+        case "categories":
+          return Promise.resolve(categories);
+        case "autostart_status":
+          return Promise.resolve({ ...DEFAULT_AUTOSTART });
+        case "get_settings":
+          return Promise.reject("sharing violation");
+        case "scan":
+          return Promise.resolve(scanResult());
+        case "scan_bin_timeout":
+          return Promise.resolve(undefined);
+        default:
+          throw new Error(`unexpected command: ${command}`);
+      }
+    });
+
+    await scanToResults();
+
+    await until(
+      () => screen.queryByText(/Settings could not be read/i) !== null,
+    );
+    const free = screen.getByRole("button", {
+      name: /^free/i,
+    }) as HTMLButtonElement;
+    // The button stays available so the read can be retried, but the click
+    // must not start a clean while the read keeps failing.
+    expect(free.disabled).toBe(false);
+    await fireEvent.click(free);
+    await flush();
+    expect(cleanDialog()?.open).not.toBe(true);
+    expect(
+      invoke.mock.calls.some(([command]) => command === "clean"),
+    ).toBe(false);
+    expect(
+      screen.queryByText(/Settings could not be read/i),
+    ).not.toBeNull();
+
+    // Saving the defaults over an unreadable file would reset dry-run,
+    // retention and the permanent setting, so SAVE is unavailable too.
+    await fireEvent.click(screen.getByRole("button", { name: "SETTINGS" }));
+    await until(() => settingsDialog()?.open === true);
+    expect(
+      (
+        screen.getByRole("button", {
+          name: "SAVE",
+        }) as HTMLButtonElement
+      ).disabled,
+    ).toBe(true);
+    expect(
+      invoke.mock.calls.some(([command]) => command === "save_settings"),
+    ).toBe(false);
   });
 });

@@ -34,6 +34,7 @@ interface DialogOptions {
   autostart?: AutostartStatus | null;
   autostartReadFailed?: boolean;
   autostartError?: string;
+  blocked?: boolean;
   error?: string;
   onAutostart?: (enabled: boolean) => void | Promise<unknown>;
   onSave?: (settings: Settings) => void | Promise<void>;
@@ -51,6 +52,7 @@ async function renderDialog(options: DialogOptions = {}) {
           : options.autostart,
       autostartReadFailed: options.autostartReadFailed ?? false,
       ready: true,
+      blocked: options.blocked ?? false,
       error: options.error ?? "",
       autostartError: options.autostartError ?? "",
       onSave: options.onSave ?? saveSettings,
@@ -75,6 +77,12 @@ function dryRunSwitch(): HTMLInputElement {
 function startupSwitch(): HTMLInputElement {
   return screen.getByRole("checkbox", {
     name: /start with windows/i,
+  }) as HTMLInputElement;
+}
+
+function permanentSwitch(): HTMLInputElement {
+  return screen.getByRole("checkbox", {
+    name: /permanent delete/i,
   }) as HTMLInputElement;
 }
 
@@ -469,6 +477,51 @@ describe("SettingsDialog", () => {
 
     finishSave();
     await vi.waitFor(() => expect(save.disabled).toBe(false));
+  });
+
+  it("blocks saving when the settings file could not be read", async () => {
+    const onSave = vi.fn(async () => undefined);
+    await renderDialog({ blocked: true, onSave });
+
+    const save = screen.getByRole("button", {
+      name: "SAVE",
+    }) as HTMLButtonElement;
+    expect(save.disabled).toBe(true);
+    expect(
+      screen.getByText(/settings file could not be read/i),
+    ).toBeTruthy();
+    await fireEvent.click(save);
+    expect(onSave).not.toHaveBeenCalled();
+  });
+
+  it("shows the permanent delete toggle on by default and saves it", async () => {
+    await renderDialog();
+
+    expect(permanentSwitch().checked).toBe(true);
+    expect(
+      screen.getByText(/regenerable caches.*deleted permanently/i),
+    ).toBeTruthy();
+
+    await fireEvent.click(permanentSwitch());
+    await fireEvent.click(screen.getByRole("button", { name: "SAVE" }));
+
+    await vi.waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("save_settings", {
+        settings: settings({ permanent_delete_regenerable: false }),
+      }),
+    );
+  });
+
+  it("keeps the stored acknowledgement when another setting is saved", async () => {
+    await renderDialog({ settings: { permanent_delete_ack: true } });
+
+    await fireEvent.click(screen.getByRole("button", { name: "SAVE" }));
+
+    await vi.waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("save_settings", {
+        settings: settings({ permanent_delete_ack: true }),
+      }),
+    );
   });
 
   it("keeps the dialog open while a save is in flight", async () => {

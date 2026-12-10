@@ -6,6 +6,8 @@
     name: string;
     bytes: number;
     pending?: boolean;
+    /** True when this category is deleted permanently, not recycled. */
+    permanent: boolean;
   }
 
   interface Props {
@@ -39,14 +41,32 @@
   let dialog = $state<HTMLDialogElement>();
   let cancelButton = $state<HTMLButtonElement>();
 
+  let permanentItems = $derived(items.filter((item) => item.permanent));
+  let recycledItems = $derived(items.filter((item) => !item.permanent));
+  let hasPermanent = $derived(permanentItems.length > 0);
+  let permanentOnly = $derived(hasPermanent && recycledItems.length === 0);
+
   let title = $derived.by(() => {
     if (dryRun) {
-      return binOnly
-        ? "Preview: permanently empty the Recycle Bin?"
-        : `Preview: move ${formatBytes(totalBytes)} to the Recycle Bin?`;
+      if (binOnly) {
+        return "Preview: permanently empty the Recycle Bin?";
+      }
+      if (permanentOnly) {
+        return `Preview: permanently delete ${formatBytes(totalBytes)}?`;
+      }
+      if (hasPermanent) {
+        return `Preview: delete ${formatBytes(totalBytes)}?`;
+      }
+      return `Preview: move ${formatBytes(totalBytes)} to the Recycle Bin?`;
     }
     if (binOnly) {
       return "Permanently empty the Recycle Bin?";
+    }
+    if (permanentOnly) {
+      return `Permanently delete ${formatBytes(totalBytes)}?`;
+    }
+    if (hasPermanent) {
+      return `Delete ${formatBytes(totalBytes)}?`;
     }
     return `Move ${formatBytes(totalBytes)} to the Recycle Bin?`;
   });
@@ -60,6 +80,11 @@
               binItems === 1 ? "item" : "items"
             }, ${formatBytes(totalBytes)} that emptying would destroy.`;
       }
+      if (hasPermanent) {
+        return recycledItems.length > 0
+          ? "Nothing will be deleted. The PERMANENT categories would be deleted permanently and cannot be restored; the rest would move to the Recycle Bin."
+          : "Nothing will be deleted. The PERMANENT categories would be deleted permanently and cannot be restored.";
+      }
       return "Nothing will be deleted. This only counts what would be moved.";
     }
     if (binOnly) {
@@ -69,13 +94,29 @@
             binItems === 1 ? "item" : "items"
           }, ${formatBytes(totalBytes)} will be destroyed.`;
     }
+    if (hasPermanent) {
+      const permanentPart = `Files in the PERMANENT categories are deleted permanently and cannot be restored.`;
+      const recycledPart =
+        recycledItems.length > 0
+          ? ` The other categories move to the Recycle Bin and can be restored until it is emptied. If the Recycle Bin cannot hold one of those files, Windows may delete it permanently, and Void will report it as permanently deleted.`
+          : "";
+      return `${permanentPart}${recycledPart}`;
+    }
     return `Files in ${formatCount(categoryCount)} ${
       categoryCount === 1 ? "category" : "categories"
     } will be moved to the Recycle Bin and can be restored until it is emptied. If the Recycle Bin cannot hold a file (disabled bin, quota, unsupported volume), Windows may delete it permanently, and Void will report it as permanently deleted.`;
   });
 
   let confirmLabel = $derived(
-    dryRun ? "RUN PREVIEW" : binOnly ? "EMPTY RECYCLE BIN" : "MOVE TO RECYCLE BIN",
+    dryRun
+      ? "RUN PREVIEW"
+      : binOnly
+        ? "EMPTY RECYCLE BIN"
+        : permanentOnly
+          ? "DELETE PERMANENTLY"
+          : hasPermanent
+            ? "DELETE"
+            : "MOVE TO RECYCLE BIN",
   );
 
   $effect(() => {
@@ -113,6 +154,9 @@
     {#each items as item (item.name)}
       <li>
         <span class="name">{item.name}</span>
+        <span class="mode" class:permanent={item.permanent}>
+          {binOnly ? "EMPTY" : item.permanent ? "PERMANENT" : "RECYCLE BIN"}
+        </span>
         <span class="size"
           >{item.pending ? "measuring…" : formatBytes(item.bytes)}</span
         >
@@ -189,7 +233,18 @@
   }
 
   .name {
+    flex: 1;
     color: var(--fg);
+  }
+
+  .mode {
+    color: var(--ink-50);
+    letter-spacing: 0.08em;
+    white-space: nowrap;
+  }
+
+  .mode.permanent {
+    color: var(--accent);
   }
 
   .size {

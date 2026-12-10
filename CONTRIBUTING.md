@@ -7,7 +7,9 @@ issue before starting a large change so the scope can be agreed first.
 
 - Keep the app user-level: no administrator rights, no UAC prompt, no system
   directories, no registry cleaning.
-- Deletions go to the Recycle Bin. Never add a permanent-delete fallback.
+- Deletions go to the Recycle Bin, except for the regenerable categories that
+  SPEC section 9 marks permanent, the explicit Recycle Bin category, and a file
+  the bin cannot hold. Never add a permanent-delete fallback.
 - No telemetry and no network calls at runtime.
 - Do not add dependencies, UI libraries or icon packs without discussing it
   in an issue first.

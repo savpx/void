@@ -185,6 +185,12 @@ jobs:
             **Portable:** download `${{ needs.build.outputs.zip_name }}`, extract it,
             and run `Void.exe`. No installer or administrator rights are needed.
 
+            **Permanent deletion (on by default):** regenerable categories
+            (browser, chat and package caches, thumbnails, error reports, crash
+            dumps) are deleted permanently and cannot be restored. Turn this off
+            in Settings -> PERMANENT DELETE. `%TEMP%` always goes to the Recycle
+            Bin, and the Recycle Bin category is unaffected.
+
             Both builds are unsigned, so Windows SmartScreen may warn on first launch.
             If you trust the download, click **More info -> Run anyway**.
 

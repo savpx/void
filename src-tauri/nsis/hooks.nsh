@@ -1,7 +1,8 @@
 ; Void installer hooks, wired through bundle > windows > nsis > installerHooks.
 ;
 ; %LOCALAPPDATA%\Void is both the install directory and the data directory:
-; logs\ holds the clean logs and settings.json will hold user settings. The
+; logs\ holds the clean logs and settings.json holds user settings and the
+; permanent-delete acknowledgement. The
 ; stock Tauri uninstaller deletes only the program files and then does a
 ; non-recursive RMDir of the install directory, so that data survives a normal
 ; uninstall and every in-place upgrade.

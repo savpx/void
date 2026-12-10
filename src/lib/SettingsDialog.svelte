@@ -14,6 +14,8 @@
     /** True when the `autostart_status` call itself failed. */
     autostartReadFailed: boolean;
     ready: boolean;
+    /** The settings file could not be read; saving would reset it. */
+    blocked?: boolean;
     error?: string;
     autostartError?: string;
     onSave: (settings: Settings) => void | Promise<void>;
@@ -28,6 +30,7 @@
     autostart = null,
     autostartReadFailed = false,
     ready,
+    blocked = false,
     error = "",
     autostartError = "",
     onSave,
@@ -39,6 +42,7 @@
   let dialog = $state<HTMLDialogElement>();
   let firstField = $state<HTMLInputElement>();
   let dryRun = $state(false);
+  let permanentDelete = $state(true);
   let retention = $state<number | undefined>(
     DEFAULT_SETTINGS.log_retention_days,
   );
@@ -116,6 +120,7 @@
     const shouldOpen = open && ready;
     if (shouldOpen && !wasOpen) {
       dryRun = settings.dry_run_default;
+      permanentDelete = settings.permanent_delete_regenerable;
       retention = settings.log_retention_days;
       // Opening the dialog never writes. The notice is shown once per
       // session, and the flag stays on disk until SAVE clears it.
@@ -182,8 +187,9 @@
 
   async function save() {
     // A registry write must finish first: closing on SAVE would hide a late
-    // autostart error.
-    if (saving || startupBusy || !ready) {
+    // autostart error. A settings file that could not be read is never
+    // replaced with defaults, so saving stays off until it loads.
+    if (saving || startupBusy || !ready || blocked) {
       return;
     }
     saving = true;
@@ -193,6 +199,7 @@
       await onSave({
         ...settings,
         dry_run_default: dryRun,
+        permanent_delete_regenerable: permanentDelete,
         log_retention_days: days,
         corrupt_recovered: false,
       });
@@ -224,6 +231,13 @@
     <p class="error" role="alert">{dialogError}</p>
   {/if}
 
+  {#if blocked}
+    <p class="error" role="alert">
+      The settings file could not be read. Saving is unavailable until it
+      loads.
+    </p>
+  {/if}
+
   <div class="rows">
     <label class="row">
       <span class="label">DRY RUN BY DEFAULT</span>
@@ -234,6 +248,19 @@
         bind:this={firstField}
       />
     </label>
+
+    <div class="row">
+      <label class="label" for="settings-permanent-delete"
+        >PERMANENT DELETE</label
+      >
+      <input
+        id="settings-permanent-delete"
+        class="switch"
+        type="checkbox"
+        bind:checked={permanentDelete}
+        aria-describedby="settings-permanent-note"
+      />
+    </div>
 
     <label class="row" for="settings-retention-days">
       <span class="label">KEEP LOGS (DAYS)</span>
@@ -273,6 +300,12 @@
     <p class="note" id={AUTOSTART_NOTE_ID}>{autostartNote}</p>
   {/if}
 
+  <p class="note" id="settings-permanent-note">
+    Regenerable caches, error reports and crash dumps are deleted permanently
+    instead of going to the Recycle Bin. They cannot be restored. Temporary
+    files and the Recycle Bin keep their current behaviour.
+  </p>
+
   <p class="note">Russian arrives in v1.2.</p>
 
   <div class="actions">
@@ -285,7 +318,7 @@
     <button
       class="confirm"
       type="button"
-      disabled={saving || startupBusy || !ready}
+      disabled={saving || startupBusy || !ready || blocked}
       aria-busy={saving}
       onclick={save}
     >

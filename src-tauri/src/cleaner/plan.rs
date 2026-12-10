@@ -25,12 +25,17 @@ use super::validate::{PathGuard, RootGate, is_excluded, is_under};
 /// Files handed to one `IFileOperation` batch.
 pub(crate) const BATCH_SIZE: usize = 128;
 
+/// Log message for a permanent deletion the setting asked for. It never
+/// appears for the bin-could-not-hold fallback, which keeps its own wording.
+const PERMANENT_NOTE: &str = "deleted permanently because the category is regenerable";
+
 /// Caller request for a clean. `confirmed` is only required for a real run;
 /// a dry run may omit it.
 ///
-/// The JSON keys are exactly `category_ids`, `dry_run` and `confirmed`
-/// (snake_case). The frontend must send these names; there is no camelCase
-/// alias.
+/// The JSON keys are exactly `category_ids`, `dry_run`, `confirmed` and
+/// `permanent_delete_regenerable` (snake_case). The frontend must send these
+/// names; there is no camelCase alias. The permanent flag is only the caller's
+/// belief: the command ANDs it with `settings.json` before cleaning.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CleanRequest {
     pub category_ids: Vec<String>,
@@ -38,6 +43,9 @@ pub struct CleanRequest {
     pub dry_run: bool,
     #[serde(default)]
     pub confirmed: bool,
+    /// The UI believes regenerable categories should be deleted permanently.
+    #[serde(default)]
+    pub permanent_delete_regenerable: bool,
 }
 
 /// Per-category clean summary. `bytes` and `files` are the pre-scan totals,
@@ -52,6 +60,12 @@ pub struct CleanCategoryResult {
     pub permanent_deleted: u64,
     pub skipped: u64,
     pub bytes_moved: u64,
+    /// Bytes of every permanent deletion, whether requested or a shell
+    /// fallback. `bytes_moved` never includes them.
+    pub bytes_permanent: u64,
+    /// The category used the permanent path because the setting asked for it,
+    /// not because the Recycle Bin could not hold a file.
+    pub permanent_by_setting: bool,
     pub permanent: bool,
     pub errors: Vec<String>,
 }
@@ -106,6 +120,9 @@ struct CategoryPlan {
     recycle_bin: bool,
     /// The pre-scan could not query the bin, so a real run must not empty it.
     recycle_bin_query_failed: bool,
+    /// Delete this category permanently: the setting is on and the category is
+    /// regenerable. Always false for `recycle_bin`.
+    permanent: bool,
 }
 
 struct ProgressCounters {
@@ -116,12 +133,14 @@ struct ProgressCounters {
 }
 
 /// Pre-scan every selected category and validate its roots before anything is
-/// touched.
+/// touched. `permanent_regenerable` is the settings policy: with it on, every
+/// category marked `permanent_safe` runs the permanent path.
 fn build_plan<F, G>(
     request: &CleanRequest,
     fs: &F,
     known: &KnownFolders,
     gate: &G,
+    permanent_regenerable: bool,
 ) -> Result<Vec<CategoryPlan>, String>
 where
     F: FileOps + Sync,
@@ -144,6 +163,7 @@ where
                 errors: Vec::new(),
                 recycle_bin: true,
                 recycle_bin_query_failed: false,
+                permanent: false,
             };
             match fs.query_recycle_bin() {
                 Ok(info) => {
@@ -175,6 +195,7 @@ where
             errors: resolved.errors,
             recycle_bin: false,
             recycle_bin_query_failed: false,
+            permanent: permanent_regenerable && definition.permanent_safe,
         };
 
         for root in resolved.roots {
@@ -236,6 +257,12 @@ pub(crate) fn validate_request(request: &CleanRequest) -> Result<(), String> {
 
 /// Run a clean or a dry run. The caller supplies an already-open log only for
 /// real runs; a dry run with a log is rejected rather than silently ignored.
+///
+/// `permanent_regenerable` mirrors `Settings::permanent_delete_regenerable`.
+/// It only selects the path for categories marked `permanent_safe`; a dry run
+/// never calls either deleter. `permanent_ack` is the stored acknowledgement:
+/// a real run refuses to delete permanently without it, but only when a
+/// planned category actually has files.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_clean<F, G, R, P>(
     request: &CleanRequest,
@@ -247,6 +274,8 @@ pub(crate) fn run_clean<F, G, R, P>(
     excluded: &[PathBuf],
     mut log: Option<&mut dyn LogSink>,
     log_path: Option<&Path>,
+    permanent_regenerable: bool,
+    permanent_ack: bool,
     on_progress: &(dyn Fn(CleanProgress) + Sync),
 ) -> Result<CleanResult, String>
 where
@@ -260,7 +289,21 @@ where
         return Err("a dry run must not open a clean log".to_string());
     }
 
-    let plans = build_plan(request, fs, known, gate)?;
+    let plans = build_plan(request, fs, known, gate, permanent_regenerable)?;
+
+    // The gate uses the plan, not the requested ids: a selected permanent-safe
+    // category with no files never needs an acknowledgement, and one that does
+    // have files always does.
+    if !request.dry_run
+        && !permanent_ack
+        && let Some(plan) = plans.iter().find(|plan| plan.permanent && plan.files > 0)
+    {
+        return Err(format!(
+            "permanent deletion was not acknowledged: {} has {} files that would be \
+             deleted permanently; accept the warning first",
+            plan.category_id, plan.files
+        ));
+    }
     let mut counters = ProgressCounters {
         done_files: 0,
         done_bytes: 0,
@@ -280,6 +323,8 @@ where
                 permanent_deleted: 0,
                 skipped: plan.rejected_roots + plan.skipped_scan,
                 bytes_moved: 0,
+                bytes_permanent: 0,
+                permanent_by_setting: plan.permanent,
                 permanent: plan.recycle_bin,
                 errors: plan.errors.clone(),
             })
@@ -310,6 +355,19 @@ where
                 counters.total_files, counters.total_bytes
             ),
         );
+        // Name every category that will lose its files for good, so the log
+        // header says what a permanent deletion was requested for.
+        let permanent: Vec<&str> = plans
+            .iter()
+            .filter(|plan| plan.permanent)
+            .map(|plan| plan.category_id)
+            .collect();
+        if !permanent.is_empty() {
+            sink.note(
+                "clean",
+                &format!("permanent delete: {}", permanent.join(", ")),
+            );
+        }
         for plan in &plans {
             if plan.missing_roots > 0 {
                 sink.note(
@@ -348,6 +406,8 @@ where
             permanent_deleted: 0,
             skipped: plan.rejected_roots,
             bytes_moved: 0,
+            bytes_permanent: 0,
+            permanent_by_setting: plan.permanent,
             permanent: plan.recycle_bin,
             errors: plan.errors.clone(),
         };
@@ -423,6 +483,7 @@ where
                 fs,
                 path_guard,
                 recycler,
+                plan.permanent,
                 excluded,
                 &mut log,
                 &mut category,
@@ -445,9 +506,9 @@ where
     Ok(result)
 }
 
-/// Walk each validated root and recycle files in batches. One batch never
-/// spans directories or roots. Returns true when a genuine shell abort stopped
-/// this category early; a per-item failure returns false and the walk goes on.
+/// Walk each validated root and delete files in batches. One batch never spans
+/// directories or roots. Returns true when a genuine shell abort stopped this
+/// category early; a per-item failure returns false and the walk goes on.
 #[allow(clippy::too_many_arguments)]
 fn clean_roots<F, R, P>(
     category_id: &str,
@@ -455,6 +516,7 @@ fn clean_roots<F, R, P>(
     fs: &F,
     path_guard: &P,
     recycler: &R,
+    permanent: bool,
     excluded: &[PathBuf],
     log: &mut Option<&mut dyn LogSink>,
     category: &mut CleanCategoryResult,
@@ -473,6 +535,7 @@ where
             fs,
             path_guard,
             recycler,
+            permanent,
             excluded,
             log,
             category,
@@ -493,6 +556,7 @@ fn clean_root<F, R, P>(
     fs: &F,
     path_guard: &P,
     recycler: &R,
+    permanent: bool,
     excluded: &[PathBuf],
     log: &mut Option<&mut dyn LogSink>,
     category: &mut CleanCategoryResult,
@@ -525,6 +589,7 @@ where
                 fs,
                 path_guard,
                 recycler,
+                permanent,
                 excluded,
                 log,
                 category,
@@ -573,6 +638,7 @@ where
                                 fs,
                                 path_guard,
                                 recycler,
+                                permanent,
                                 excluded,
                                 log,
                                 category,
@@ -617,6 +683,7 @@ where
             fs,
             path_guard,
             recycler,
+            permanent,
             excluded,
             log,
             category,
@@ -630,10 +697,10 @@ where
     false
 }
 
-/// Re-check, recycle and record one batch. The not-attempted tail is retried
+/// Re-check, delete and record one batch. The not-attempted tail is retried
 /// once. Returns true only when the shell aborted that tail with no real
 /// per-item error: a per-item failure is an ordinary outcome and must not stop
-/// the walk.
+/// the walk. `permanent` chooses the delete path, never the re-check.
 #[allow(clippy::too_many_arguments)]
 fn flush_batch<F, R, P>(
     category_id: &str,
@@ -643,6 +710,7 @@ fn flush_batch<F, R, P>(
     fs: &F,
     path_guard: &P,
     recycler: &R,
+    permanent: bool,
     excluded: &[PathBuf],
     log: &mut Option<&mut dyn LogSink>,
     category: &mut CleanCategoryResult,
@@ -700,7 +768,12 @@ where
         }
 
         let paths: Vec<PathBuf> = remaining.iter().map(|(path, _)| path.clone()).collect();
-        let outcome = match recycler.recycle_batch(&paths) {
+        let shell = if permanent {
+            recycler.permanent_delete_batch(&paths, owning_root)
+        } else {
+            recycler.recycle_batch(&paths)
+        };
+        let outcome = match shell {
             Ok(outcome) if outcome.outcomes.len() == remaining.len() => outcome,
             Ok(_) => BatchOutcome {
                 aborted: false,
@@ -730,8 +803,21 @@ where
                         sink.record(category_id, &path, AttemptResult::Moved);
                     }
                 }
-                RecycleOutcome::PermanentDeleted => {
+                RecycleOutcome::Deleted => {
+                    // The category asked for the permanent path; this is not a
+                    // shell fallback and never a failure.
                     category.permanent_deleted += 1;
+                    category.bytes_permanent = category.bytes_permanent.saturating_add(len);
+                    counters.done_files += 1;
+                    counters.done_bytes = counters.done_bytes.saturating_add(len);
+                    if let Some(sink) = log.as_deref_mut() {
+                        sink.record(category_id, &path, AttemptResult::Permanent(PERMANENT_NOTE));
+                    }
+                }
+                RecycleOutcome::PermanentDeleted => {
+                    // A recycle batch whose bin could not hold the file.
+                    category.permanent_deleted += 1;
+                    category.bytes_permanent = category.bytes_permanent.saturating_add(len);
                     counters.done_files += 1;
                     counters.done_bytes = counters.done_bytes.saturating_add(len);
                     record_error(
@@ -965,6 +1051,11 @@ mod tests {
             self
         }
 
+        fn with_dir(mut self, path: &str) -> Self {
+            self.ensure_dir(Path::new(path));
+            self
+        }
+
         fn with_reparse_dir(mut self, path: &str) -> Self {
             let path = Path::new(path);
             if let Some(parent) = path.parent() {
@@ -1150,6 +1241,7 @@ mod tests {
         /// the shared `FakeFs` set.
         flip_after_first_batch: Mutex<PendingDirFlip>,
         batches: Mutex<Vec<Vec<PathBuf>>>,
+        permanent_batches: Mutex<Vec<Vec<PathBuf>>>,
         empty_calls: AtomicUsize,
     }
 
@@ -1158,6 +1250,16 @@ mod tests {
             self.batches
                 .lock()
                 .expect("batches")
+                .iter()
+                .flatten()
+                .cloned()
+                .collect()
+        }
+
+        fn permanent_attempted(&self) -> Vec<PathBuf> {
+            self.permanent_batches
+                .lock()
+                .expect("permanent_batches")
                 .iter()
                 .flatten()
                 .cloned()
@@ -1210,6 +1312,36 @@ mod tests {
 
             once.retain(|path| !paths.contains(path));
             Ok(BatchOutcome { aborted, outcomes })
+        }
+
+        fn permanent_delete_batch(
+            &self,
+            paths: &[PathBuf],
+            _owning_root: &Path,
+        ) -> Result<BatchOutcome, String> {
+            self.permanent_batches
+                .lock()
+                .expect("permanent_batches")
+                .push(paths.to_vec());
+
+            // A permanent batch never recycles, so an ordinary path is
+            // `Deleted`. Locked files and aborts are simulated through `fail`;
+            // the shell-abort tail logic is exercised on the recycle path.
+            let outcomes = paths
+                .iter()
+                .map(|path| {
+                    if self.fail.contains(path) {
+                        RecycleOutcome::Failed("simulated failure".to_string())
+                    } else {
+                        RecycleOutcome::Deleted
+                    }
+                })
+                .collect();
+
+            Ok(BatchOutcome {
+                aborted: false,
+                outcomes,
+            })
         }
 
         fn empty_recycle_bin(&self) -> Result<(), String> {
@@ -1267,6 +1399,7 @@ mod tests {
             category_ids: ids.iter().map(|id| (*id).to_string()).collect(),
             dry_run,
             confirmed: true,
+            permanent_delete_regenerable: true,
         }
     }
 
@@ -1276,6 +1409,62 @@ mod tests {
         gate: &FakeGate,
         path_guard: &FakePathGuard,
         recycler: &FakeRecycler,
+        log: Option<&mut dyn LogSink>,
+        excluded: &[PathBuf],
+    ) -> Result<CleanResult, String> {
+        run_in_mode(
+            request, fs, gate, path_guard, recycler, false, log, excluded,
+        )
+    }
+
+    /// Run with the permanent-delete policy on, so `permanent_safe`
+    /// categories take the permanent path.
+    fn run_permanent(
+        request: &CleanRequest,
+        fs: &FakeFs,
+        gate: &FakeGate,
+        path_guard: &FakePathGuard,
+        recycler: &FakeRecycler,
+        log: Option<&mut dyn LogSink>,
+        excluded: &[PathBuf],
+    ) -> Result<CleanResult, String> {
+        run_in_mode(request, fs, gate, path_guard, recycler, true, log, excluded)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_in_mode(
+        request: &CleanRequest,
+        fs: &FakeFs,
+        gate: &FakeGate,
+        path_guard: &FakePathGuard,
+        recycler: &FakeRecycler,
+        permanent_regenerable: bool,
+        log: Option<&mut dyn LogSink>,
+        excluded: &[PathBuf],
+    ) -> Result<CleanResult, String> {
+        run_with_ack(
+            request,
+            fs,
+            gate,
+            path_guard,
+            recycler,
+            permanent_regenerable,
+            true,
+            log,
+            excluded,
+        )
+    }
+
+    /// Run with an explicit acknowledgement state.
+    #[allow(clippy::too_many_arguments)]
+    fn run_with_ack(
+        request: &CleanRequest,
+        fs: &FakeFs,
+        gate: &FakeGate,
+        path_guard: &FakePathGuard,
+        recycler: &FakeRecycler,
+        permanent_regenerable: bool,
+        permanent_ack: bool,
         log: Option<&mut dyn LogSink>,
         excluded: &[PathBuf],
     ) -> Result<CleanResult, String> {
@@ -1289,6 +1478,8 @@ mod tests {
             excluded,
             log,
             None,
+            permanent_regenerable,
+            permanent_ack,
             &|_| {},
         )
     }
@@ -1314,13 +1505,19 @@ mod tests {
     #[test]
     fn request_json_uses_the_documented_snake_case_keys() {
         let request: CleanRequest = serde_json::from_str(
-            r#"{"category_ids":["user_temp"],"dry_run":true,"confirmed":false}"#,
+            r#"{"category_ids":["user_temp"],"dry_run":true,"confirmed":false,"permanent_delete_regenerable":true}"#,
         )
         .expect("the documented snake_case request must deserialize");
 
         assert_eq!(request.category_ids, vec!["user_temp"]);
         assert!(request.dry_run);
         assert!(!request.confirmed);
+        assert!(request.permanent_delete_regenerable);
+
+        // An older caller that omits the flag is never treated as permanent.
+        let request: CleanRequest =
+            serde_json::from_str(r#"{"category_ids":["user_temp"]}"#).expect("minimal request");
+        assert!(!request.permanent_delete_regenerable);
     }
 
     #[test]
@@ -1692,6 +1889,8 @@ mod tests {
             &[],
             None,
             Some(Path::new(r"C:\fake\clean.log")),
+            false,
+            true,
             &|_| {},
         )
         .expect("dry run should succeed");
@@ -1720,6 +1919,8 @@ mod tests {
             &[],
             Some(&mut log),
             None,
+            false,
+            true,
             &|_| {},
         )
         .expect_err("a dry run with a log must be rejected");
@@ -1745,6 +1946,8 @@ mod tests {
             &[],
             Some(&mut log),
             None,
+            false,
+            true,
             &|_| {},
         )
         .expect_err("confirmed: false must be rejected");
@@ -1879,6 +2082,356 @@ mod tests {
             log.lines
                 .iter()
                 .any(|line| line.starts_with("PERM user_temp"))
+        );
+    }
+
+    #[test]
+    fn regenerable_categories_are_deleted_permanently_when_the_setting_is_on() {
+        let fs = FakeFs::new()
+            .with_file(r"C:\Temp\keep.tmp", 10)
+            .with_file(r"C:\Users\tester\AppData\Local\CrashDumps\old.dmp", 20);
+        let recycler = FakeRecycler::default();
+        let mut log = FakeLog::default();
+
+        let result = run_permanent(
+            &request(&["user_temp", "crash_dumps"], false),
+            &fs,
+            &FakeGate::default(),
+            &FakePathGuard::default(),
+            &recycler,
+            Some(&mut log),
+            &[],
+        )
+        .expect("clean should run");
+
+        assert_eq!(
+            recycler.permanent_attempted(),
+            vec![PathBuf::from(
+                r"C:\Users\tester\AppData\Local\CrashDumps\old.dmp"
+            )],
+            "a regenerable category must use the permanent path"
+        );
+        assert_eq!(
+            recycler.attempted(),
+            vec![PathBuf::from(r"C:\Temp\keep.tmp")],
+            "user_temp may hold unsaved work and must stay in the bin"
+        );
+        assert_eq!(result.moved, 1);
+        assert_eq!(result.permanent_deleted, 1);
+        assert_eq!(
+            result.bytes_moved, 10,
+            "permanent bytes are not moved bytes"
+        );
+        assert_eq!(result.failed, 0);
+
+        let crash = result
+            .categories
+            .iter()
+            .find(|category| category.category_id == "crash_dumps")
+            .expect("crash_dumps result");
+        assert!(crash.permanent_by_setting);
+        assert_eq!(crash.permanent_deleted, 1);
+        assert_eq!(crash.bytes_permanent, 20);
+        assert!(!crash.permanent, "the recycle_bin flag stays bin-only");
+        let temp = result
+            .categories
+            .iter()
+            .find(|category| category.category_id == "user_temp")
+            .expect("user_temp result");
+        assert!(!temp.permanent_by_setting);
+        assert_eq!(temp.moved, 1);
+        assert_eq!(temp.bytes_permanent, 0);
+
+        assert!(
+            log.lines
+                .iter()
+                .any(|line| line.starts_with("PERM crash_dumps")
+                    && line.contains("deleted permanently because the category is regenerable")),
+            "the permanent path must be logged as such: {:?}",
+            log.lines
+        );
+        assert!(
+            log.notes
+                .iter()
+                .any(|note| note == "NOTE clean permanent delete: crash_dumps"),
+            "the header must name the permanent categories: {:?}",
+            log.notes
+        );
+    }
+
+    #[test]
+    fn the_setting_never_changes_the_recycle_bin_category() {
+        let fs = FakeFs::new().with_recycle_bin(4_096, 3);
+        let recycler = FakeRecycler::default();
+        let mut log = FakeLog::default();
+
+        let result = run_permanent(
+            &request(&["recycle_bin"], false),
+            &fs,
+            &FakeGate::default(),
+            &FakePathGuard::default(),
+            &recycler,
+            Some(&mut log),
+            &[],
+        )
+        .expect("clean should run");
+
+        assert_eq!(recycler.empty_calls.load(Ordering::SeqCst), 1);
+        assert!(recycler.permanent_attempted().is_empty());
+        assert_eq!(result.permanent_deleted, 3);
+        assert!(result.categories[0].permanent);
+        assert!(
+            !result.categories[0].permanent_by_setting,
+            "emptying the bin is its own permanent action, not the setting"
+        );
+        assert!(
+            log.notes
+                .iter()
+                .any(|note| note.contains("permanently emptied the Recycle Bin")),
+            "{:?}",
+            log.notes
+        );
+    }
+
+    #[test]
+    fn the_setting_off_keeps_every_category_in_the_recycle_bin() {
+        let fs = FakeFs::new()
+            .with_file(r"C:\Temp\keep.tmp", 10)
+            .with_file(r"C:\Users\tester\AppData\Local\CrashDumps\old.dmp", 20);
+        let recycler = FakeRecycler::default();
+
+        let result = run_with(
+            &request(&["user_temp", "crash_dumps"], false),
+            &fs,
+            &FakeGate::default(),
+            &FakePathGuard::default(),
+            &recycler,
+            None,
+            &[],
+        )
+        .expect("clean should run");
+
+        assert!(
+            recycler.permanent_attempted().is_empty(),
+            "the setting off must never call the permanent deleter"
+        );
+        assert_eq!(recycler.attempted().len(), 2);
+        assert_eq!(result.moved, 2);
+        assert_eq!(result.permanent_deleted, 0);
+        assert!(
+            result
+                .categories
+                .iter()
+                .all(|category| !category.permanent_by_setting)
+        );
+    }
+
+    #[test]
+    fn a_mixed_selection_uses_both_paths_in_one_run() {
+        let fs = FakeFs::new()
+            .with_file(r"C:\Temp\keep.tmp", 1)
+            .with_file(r"C:\Users\tester\AppData\Local\CrashDumps\one.dmp", 2)
+            .with_file(r"C:\Users\tester\AppData\Local\npm-cache\_cacache\index", 3);
+        let recycler = FakeRecycler::default();
+
+        let result = run_permanent(
+            &request(&["user_temp", "crash_dumps", "package_caches"], false),
+            &fs,
+            &FakeGate::default(),
+            &FakePathGuard::default(),
+            &recycler,
+            None,
+            &[],
+        )
+        .expect("clean should run");
+
+        assert_eq!(result.moved, 1, "user_temp is recycled");
+        assert_eq!(result.permanent_deleted, 2, "both caches are deleted");
+        assert_eq!(
+            recycler.attempted(),
+            vec![PathBuf::from(r"C:\Temp\keep.tmp")]
+        );
+        let mut permanent = recycler.permanent_attempted();
+        permanent.sort();
+        assert_eq!(
+            permanent,
+            vec![
+                PathBuf::from(r"C:\Users\tester\AppData\Local\CrashDumps\one.dmp"),
+                PathBuf::from(r"C:\Users\tester\AppData\Local\npm-cache\_cacache\index"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_dry_run_never_calls_either_shell_path() {
+        let fs = FakeFs::new().with_file(r"C:\Users\tester\AppData\Local\CrashDumps\one.dmp", 2);
+        let recycler = FakeRecycler::default();
+
+        let result = run_permanent(
+            &request(&["crash_dumps"], true),
+            &fs,
+            &FakeGate::default(),
+            &FakePathGuard::default(),
+            &recycler,
+            None,
+            &[],
+        )
+        .expect("dry run should succeed");
+
+        assert!(result.dry_run);
+        assert_eq!(result.permanent_deleted, 0);
+        assert_eq!(result.categories[0].bytes_permanent, 0);
+        assert!(recycler.attempted().is_empty());
+        assert!(recycler.permanent_attempted().is_empty());
+        assert!(
+            result.categories[0].permanent_by_setting,
+            "the dry run reports the path a real run would take"
+        );
+    }
+
+    #[test]
+    fn a_locked_file_in_a_permanent_batch_does_not_stop_the_rest() {
+        let fs = FakeFs::new()
+            .with_file(r"C:\Users\tester\AppData\Local\CrashDumps\a.dmp", 1)
+            .with_file(r"C:\Users\tester\AppData\Local\CrashDumps\locked.dmp", 2)
+            .with_file(r"C:\Users\tester\AppData\Local\npm-cache\_cacache\index", 3);
+        let mut recycler = FakeRecycler::default();
+        recycler.fail.insert(PathBuf::from(
+            r"C:\Users\tester\AppData\Local\CrashDumps\locked.dmp",
+        ));
+
+        let result = run_permanent(
+            &request(&["crash_dumps", "package_caches"], false),
+            &fs,
+            &FakeGate::default(),
+            &FakePathGuard::default(),
+            &recycler,
+            None,
+            &[],
+        )
+        .expect("clean should run");
+
+        assert_eq!(result.permanent_deleted, 2);
+        assert_eq!(result.failed, 1);
+        assert!(!result.aborted, "a locked file is not a shell abort");
+        assert!(
+            recycler.permanent_attempted().contains(&PathBuf::from(
+                r"C:\Users\tester\AppData\Local\npm-cache\_cacache\index"
+            )),
+            "a later category must still run after a locked file"
+        );
+    }
+
+    #[test]
+    fn a_real_permanent_clean_needs_ack_only_when_a_planned_category_has_files() {
+        let empty_permanent = r"C:\Users\tester\AppData\Local\CrashDumps";
+        let fs = FakeFs::new()
+            .with_dir(empty_permanent)
+            .with_file(r"C:\Temp\keep.tmp", 5);
+        let recycler = FakeRecycler::default();
+
+        let result = run_with_ack(
+            &request(&["user_temp", "crash_dumps"], false),
+            &fs,
+            &FakeGate::default(),
+            &FakePathGuard::default(),
+            &recycler,
+            true,
+            false,
+            None,
+            &[],
+        )
+        .expect("an empty permanent-safe category must not need an acknowledgement");
+
+        assert_eq!(result.moved, 1);
+        assert_eq!(result.permanent_deleted, 0);
+        assert!(recycler.permanent_attempted().is_empty());
+
+        // The same request with a real file in the permanent category must be
+        // refused before anything is attempted.
+        let fs = fs.with_file(r"C:\Users\tester\AppData\Local\CrashDumps\old.dmp", 3);
+        let recycler = FakeRecycler::default();
+        let error = run_with_ack(
+            &request(&["user_temp", "crash_dumps"], false),
+            &fs,
+            &FakeGate::default(),
+            &FakePathGuard::default(),
+            &recycler,
+            true,
+            false,
+            None,
+            &[],
+        )
+        .expect_err("a non-empty permanent category needs the acknowledgement");
+
+        assert!(error.contains("not acknowledged"), "{error}");
+        assert!(error.contains("crash_dumps"), "{error}");
+        assert!(recycler.attempted().is_empty());
+        assert!(recycler.permanent_attempted().is_empty());
+    }
+
+    #[test]
+    fn a_dry_run_of_a_permanent_category_needs_no_acknowledgement() {
+        let fs = FakeFs::new().with_file(r"C:\Users\tester\AppData\Local\CrashDumps\old.dmp", 3);
+        let recycler = FakeRecycler::default();
+
+        let result = run_with_ack(
+            &request(&["crash_dumps"], true),
+            &fs,
+            &FakeGate::default(),
+            &FakePathGuard::default(),
+            &recycler,
+            true,
+            false,
+            None,
+            &[],
+        )
+        .expect("a dry run never deletes and needs no acknowledgement");
+
+        assert!(result.dry_run);
+        assert_eq!(result.categories[0].files, 1);
+        assert!(recycler.permanent_attempted().is_empty());
+    }
+
+    #[test]
+    fn the_permanent_path_keeps_the_recheck_and_the_path_guard() {
+        // `with_reparse_on_metadata` simulates a symlink or junction: Windows
+        // marks both with FILE_ATTRIBUTE_REPARSE_POINT, which is exactly what
+        // the guard checks before the permanent batch.
+        let fs = FakeFs::new()
+            .with_file(r"C:\Users\tester\AppData\Local\CrashDumps\keep.dmp", 1)
+            .with_file(r"C:\Users\tester\AppData\Local\CrashDumps\swapped.dmp", 2)
+            .with_reparse_on_metadata(r"C:\Users\tester\AppData\Local\CrashDumps\swapped.dmp");
+        let mut path_guard = FakePathGuard::default();
+        path_guard.outside.insert(PathBuf::from(
+            r"C:\Users\tester\AppData\Local\CrashDumps\keep.dmp",
+        ));
+        let recycler = FakeRecycler::default();
+
+        let result = run_permanent(
+            &request(&["crash_dumps"], false),
+            &fs,
+            &FakeGate::default(),
+            &path_guard,
+            &recycler,
+            None,
+            &[],
+        )
+        .expect("clean should run");
+
+        assert!(
+            recycler.permanent_attempted().is_empty(),
+            "a reparse point and an escaped path never reach the shell"
+        );
+        assert_eq!(result.permanent_deleted, 0);
+        assert!(result.skipped >= 2, "skipped {}", result.skipped);
+        assert!(
+            result.categories[0]
+                .errors
+                .iter()
+                .any(|error| error.contains("canonical path left the owning root")),
+            "{:?}",
+            result.categories[0].errors
         );
     }
 
@@ -2183,6 +2736,8 @@ mod tests {
             &[],
             Some(&mut log),
             Some(&log_path),
+            false,
+            true,
             &|_| {},
         )
         .expect("real clean should run");

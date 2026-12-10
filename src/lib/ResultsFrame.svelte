@@ -27,6 +27,10 @@
     locationCount: number;
     dryRun: boolean;
     settingsReady: boolean;
+    /** Settings could not be read; cleaning is blocked until they load. */
+    settingsBlocked: boolean;
+    /** `Settings::permanent_delete_regenerable`; decides the dialog labels. */
+    permanentRegenerable: boolean;
     cleanResult: CleanResult | null;
     cleanProgress: CleanProgress | null;
     cleanError: string;
@@ -35,6 +39,8 @@
     onRescan: () => void;
     onRetry: () => void;
     onToggleDryRun: () => void;
+    /** Resolves true once the clean may open its confirmation dialog. */
+    onRequestConfirm: () => boolean | Promise<boolean>;
     onConfirmClean: () => void;
     onBackToResults: () => void;
     onOpenSettings: () => void;
@@ -55,6 +61,8 @@
     locationCount,
     dryRun,
     settingsReady,
+    settingsBlocked,
+    permanentRegenerable,
     cleanResult,
     cleanProgress,
     cleanError,
@@ -63,6 +71,7 @@
     onRescan,
     onRetry,
     onToggleDryRun,
+    onRequestConfirm,
     onConfirmClean,
     onBackToResults,
     onOpenSettings,
@@ -80,6 +89,11 @@
     dimmed: boolean;
     pending: boolean;
     notMeasured: boolean;
+  }
+
+  /** "1 file" / "2 files", so a single file never reads "1 files". */
+  function filesLabel(count: number): string {
+    return `${formatCount(count)} ${count === 1 ? "file" : "files"}`;
   }
 
   let binOnly = $derived(
@@ -148,6 +162,11 @@
           bytes: item?.pending ? 0 : (item?.bytes ?? 0),
           files: item?.pending ? 0 : (item?.files ?? 0),
           pending: item?.pending === true,
+          permanent:
+            category.id !== "recycle_bin" &&
+            permanentRegenerable &&
+            category.permanent_safe &&
+            (item?.files ?? 0) > 0,
         };
       }),
   );
@@ -215,6 +234,55 @@
       ? cleanResult.categories.reduce((sum, category) => sum + category.files, 0)
       : 0,
   );
+  let summaryPermanentBytes = $derived(
+    cleanResult
+      ? cleanResult.categories.reduce(
+          (sum, category) => sum + category.bytes_permanent,
+          0,
+        )
+      : 0,
+  );
+  let summaryPermanentPlanned = $derived(
+    cleanResult?.categories.some((category) => category.permanent_by_setting) ===
+      true,
+  );
+  let summaryPermanent = $derived(
+    !summaryDry && (cleanResult?.permanent_deleted ?? 0) > 0,
+  );
+  let summaryWouldPermanentBytes = $derived(
+    cleanResult
+      ? cleanResult.categories.reduce(
+          (sum, category) =>
+            sum + (category.permanent_by_setting ? category.bytes : 0),
+          0,
+        )
+      : 0,
+  );
+  let summaryWouldBinBytes = $derived(
+    cleanResult
+      ? cleanResult.categories.reduce(
+          (sum, category) =>
+            sum + (category.permanent_by_setting ? 0 : category.bytes),
+          0,
+        )
+      : 0,
+  );
+  let summaryPermanentBySetting = $derived(
+    cleanResult
+      ? cleanResult.categories.reduce(
+          (sum, category) =>
+            sum +
+            (category.permanent_by_setting ? category.permanent_deleted : 0),
+          0,
+        )
+      : 0,
+  );
+  let summaryPermanentFallback = $derived(
+    Math.max(
+      0,
+      (cleanResult?.permanent_deleted ?? 0) - summaryPermanentBySetting,
+    ),
+  );
   let summaryBinItems = $derived(
     summaryBin
       ? summaryDry
@@ -240,7 +308,13 @@
         ? "RECYCLE BIN NOT EMPTIED"
         : "RECYCLE BIN EMPTIED";
     }
-    return summaryDry ? "WOULD MOVE" : "MOVED";
+    if (summaryDry) {
+      if (!summaryPermanentPlanned) {
+        return "WOULD MOVE";
+      }
+      return summaryWouldBinBytes > 0 ? "WOULD CLEAN" : "WOULD DELETE";
+    }
+    return summaryPermanent ? "FREED" : "MOVED";
   });
   let summaryValue = $derived(
     summaryBin
@@ -248,7 +322,11 @@
           summaryBinItems === 1 ? "item" : "items"
         }`
       : formatBytes(
-          summaryDry ? summaryWouldBytes : (cleanResult?.bytes_moved ?? 0),
+          summaryDry
+            ? summaryWouldBytes
+            : summaryPermanent
+              ? summaryPermanentBytes
+              : (cleanResult?.bytes_moved ?? 0),
         ),
   );
   let summarySubline = $derived.by(() => {
@@ -261,24 +339,51 @@
         summaryDry ? "would be destroyed" : "destroyed"
       } · ${formatCount(cleanResult.skipped)} skipped · ${formatCount(cleanResult.failed)} failed`;
     }
-    const files = summaryDry ? summaryWouldFiles : cleanResult.moved;
-    return `${formatCount(files)} files ${
-      summaryDry ? "would move" : "moved"
-    } · ${formatCount(cleanResult.skipped)} skipped · ${formatCount(cleanResult.failed)} failed`;
+    const tail = `${formatCount(cleanResult.skipped)} skipped · ${formatCount(cleanResult.failed)} failed`;
+    if (summaryDry) {
+      if (summaryPermanentPlanned && summaryWouldBinBytes > 0) {
+        return `${formatBytes(summaryWouldPermanentBytes)} would be deleted permanently · ${formatBytes(summaryWouldBinBytes)} would move to the Recycle Bin · ${tail}`;
+      }
+      if (summaryPermanentPlanned) {
+        return `${formatBytes(summaryWouldPermanentBytes)} would be deleted permanently · ${tail}`;
+      }
+      return `${filesLabel(summaryWouldFiles)} would move · ${tail}`;
+    }
+    if (summaryPermanent && (cleanResult.bytes_moved ?? 0) > 0) {
+      return `${formatBytes(summaryPermanentBytes)} freed now · ${formatBytes(cleanResult.bytes_moved)} can be freed by emptying the Recycle Bin · ${tail}`;
+    }
+    if (summaryPermanent) {
+      return `${formatBytes(summaryPermanentBytes)} freed now · ${tail}`;
+    }
+    return `${filesLabel(cleanResult.moved)} moved · ${tail}`;
   });
   let summaryPermanentWarning = $derived.by(() => {
-    if (!cleanResult || summaryBin || cleanResult.permanent_deleted === 0) {
+    if (!cleanResult || summaryBin) {
       return "";
     }
-    const count = cleanResult.permanent_deleted;
-    return `${formatCount(count)} ${
-      count === 1 ? "file was" : "files were"
-    } permanently deleted because the Recycle Bin could not hold ${
-      count === 1 ? "it" : "them"
-    }.`;
+    const parts: string[] = [];
+    if (summaryPermanentBySetting > 0) {
+      const count = summaryPermanentBySetting;
+      parts.push(
+        `${formatCount(count)} ${
+          count === 1 ? "file" : "files"
+        } in regenerable categories ${count === 1 ? "was" : "were"} permanently deleted and cannot be restored.`,
+      );
+    }
+    if (summaryPermanentFallback > 0) {
+      const count = summaryPermanentFallback;
+      parts.push(
+        `${formatCount(count)} ${
+          count === 1 ? "file was" : "files were"
+        } permanently deleted because the Recycle Bin could not hold ${
+          count === 1 ? "it" : "them"
+        }.`,
+      );
+    }
+    return parts.join(" ");
   });
   let summaryMovedNote = $derived(
-    !summaryDry && !summaryBin && (cleanResult?.moved ?? 0) > 0
+    !summaryDry && !summaryBin && !summaryPermanent && (cleanResult?.moved ?? 0) > 0
       ? "Empty the Recycle Bin to free the space."
       : "",
   );
@@ -483,10 +588,12 @@
   });
 
   let primaryDisabled = $derived(
-    selectedBytes <= 0 || phase !== "results",
+    selectedBytes <= 0 || phase !== "results" || !settingsReady,
   );
 
   let dialogOpen = $state(false);
+  /** One confirmation request at a time, so a double click cannot leak one. */
+  let confirmPending = false;
   let copyState = $state<"idle" | "copied" | "failed">("idle");
 
   async function copyLogPath() {
@@ -504,11 +611,18 @@
     }
   }
 
-  function openCleanDialog() {
-    if (phase !== "results" || primaryDisabled) {
+  async function openCleanDialog() {
+    if (phase !== "results" || primaryDisabled || confirmPending) {
       return;
     }
-    dialogOpen = true;
+    confirmPending = true;
+    try {
+      if ((await onRequestConfirm()) && phase === "results") {
+        dialogOpen = true;
+      }
+    } finally {
+      confirmPending = false;
+    }
   }
 
   function closeCleanDialog() {
@@ -528,9 +642,17 @@
     (primaryButton ?? retryButton)?.focus();
   }
 
-  function retryClean() {
-    if (phase === "clean-failed") {
-      dialogOpen = true;
+  async function retryClean() {
+    if (phase !== "clean-failed" || confirmPending) {
+      return;
+    }
+    confirmPending = true;
+    try {
+      if (await onRequestConfirm()) {
+        dialogOpen = true;
+      }
+    } finally {
+      confirmPending = false;
     }
   }
 
@@ -861,7 +983,13 @@
             </button>
           </div>
         {:else}
-          <p class="hint"><span class="key">space</span> <span class="act">toggle</span></p>
+          {#if settingsBlocked}
+            <p class="hint hint-error">
+              Settings could not be read. Try again to retry the read.
+            </p>
+          {:else}
+            <p class="hint"><span class="key">space</span> <span class="act">toggle</span></p>
+          {/if}
           <div class="actions">
             <button
               class="secondary"
@@ -1370,6 +1498,11 @@
 
   .hint .act {
     color: var(--ink-45);
+  }
+
+  .hint-error {
+    color: var(--accent);
+    white-space: normal;
   }
 
   .actions {
