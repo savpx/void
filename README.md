@@ -65,6 +65,8 @@ The setup executable ships from v1.1. Published 1.0.x releases are portable-only
 
 The installer creates a Start Menu shortcut and an uninstaller, which you can reach from Windows Settings -> Apps. Running a newer setup upgrades the existing installation in place. Logs in `%LOCALAPPDATA%\Void\logs` and `settings.json` are kept on upgrade and after a normal uninstall; if you tick **Delete app data**, the uninstaller removes the settings and logs and removes the `%LOCALAPPDATA%\Void` folder when no other files remain in it.
 
+The installed build can start Void at Windows sign-in. The **START WITH WINDOWS** toggle in Settings is off by default and writes only the per-user `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` value `Void`, pointing at the installed `Void.exe`; turning it off deletes the value, and the uninstaller removes it. The row always shows the live registry state, and a value that points at a different copy of Void shows as Off. The portable ZIP does not offer autostart.
+
 ### Portable zip
 
 1. Download `void-<version>-windows-x64.zip` from the [latest release](https://github.com/savpx/void/releases/latest).

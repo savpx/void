@@ -2,7 +2,9 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/svelte";
 import App from "./App.svelte";
 import {
+  DEFAULT_AUTOSTART,
   DEFAULT_SETTINGS,
+  type AutostartStatus,
   type CategoryInfo,
   type CleanRequest,
   type CleanResult,
@@ -118,6 +120,17 @@ async function flush() {
   });
 }
 
+/** A promise the test settles itself, so the pending state can be observed. */
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((done, fail) => {
+    resolve = done;
+    reject = fail;
+  });
+  return { promise, resolve, reject };
+}
+
 async function until(predicate: () => boolean) {
   for (let turn = 0; turn < 20; turn += 1) {
     if (predicate()) {
@@ -145,6 +158,12 @@ function settingsDialog(): HTMLDialogElement | null {
   );
 }
 
+function startupSwitch(): HTMLInputElement {
+  return screen.getByRole("checkbox", {
+    name: /start with windows/i,
+  }) as HTMLInputElement;
+}
+
 describe("App scan timeout", () => {
   beforeAll(() => {
     // jsdom has no modal dialog implementation.
@@ -168,6 +187,8 @@ describe("App scan timeout", () => {
       switch (command) {
         case "categories":
           return categories;
+        case "autostart_status":
+          return { ...DEFAULT_AUTOSTART };
         case "get_settings":
           return { ...DEFAULT_SETTINGS };
         case "scan":
@@ -227,6 +248,8 @@ describe("App scan timeout", () => {
       switch (command) {
         case "categories":
           return categories;
+        case "autostart_status":
+          return { ...DEFAULT_AUTOSTART };
         case "get_settings":
           return { ...DEFAULT_SETTINGS, dry_run_default: true };
         case "scan":
@@ -281,6 +304,8 @@ describe("App scan timeout", () => {
       switch (command) {
         case "categories":
           return Promise.resolve(categories);
+        case "autostart_status":
+          return Promise.resolve({ ...DEFAULT_AUTOSTART });
         case "get_settings":
           return Promise.resolve({ ...DEFAULT_SETTINGS, corrupt_recovered: true });
         case "save_settings":
@@ -330,6 +355,8 @@ describe("App scan timeout", () => {
       switch (command) {
         case "categories":
           return Promise.resolve(categories);
+        case "autostart_status":
+          return Promise.resolve({ ...DEFAULT_AUTOSTART });
         case "get_settings":
           return new Promise<Settings>((resolve) => {
             finishLoad = resolve;
@@ -361,6 +388,8 @@ describe("App scan timeout", () => {
       switch (command) {
         case "categories":
           return Promise.resolve(categories);
+        case "autostart_status":
+          return Promise.resolve({ ...DEFAULT_AUTOSTART });
         case "get_settings":
           return Promise.resolve({ ...DEFAULT_SETTINGS });
         case "save_settings":
@@ -423,6 +452,8 @@ describe("App scan timeout", () => {
       switch (command) {
         case "categories":
           return Promise.resolve(categories);
+        case "autostart_status":
+          return Promise.resolve({ ...DEFAULT_AUTOSTART });
         case "get_settings":
           return new Promise<Settings>((resolve) => {
             finishLoad = resolve;
@@ -476,6 +507,8 @@ describe("App scan timeout", () => {
       switch (command) {
         case "categories":
           return Promise.resolve(categories);
+        case "autostart_status":
+          return Promise.resolve({ ...DEFAULT_AUTOSTART });
         case "get_settings":
           return Promise.resolve({ ...DEFAULT_SETTINGS });
         case "save_settings":
@@ -533,5 +566,195 @@ describe("App scan timeout", () => {
     expect(state()).toBe("cleaning");
     expect(screen.queryByText("PREVIEWING")).toBeNull();
     finishClean(cleanResult());
+  });
+
+  it("keeps the autostart toggle disabled in the portable build", async () => {
+    render(App);
+    await until(() => screen.queryByText("3 LOCATIONS") !== null);
+
+    await fireEvent.click(screen.getByRole("button", { name: "SETTINGS" }));
+    await until(() => settingsDialog()?.open === true);
+
+    const startup = startupSwitch();
+    expect(startup.disabled).toBe(false);
+    expect(startup.getAttribute("aria-disabled")).toBe("true");
+    await until(
+      () => screen.queryByText("Available in the installed build only.") !== null,
+    );
+
+    await fireEvent.click(startup);
+    await flush();
+
+    expect(
+      invoke.mock.calls.some(([command]) => command === "set_autostart"),
+    ).toBe(false);
+    expect(startup.checked).toBe(false);
+  });
+
+  it("shows only one pending state while the autostart write is in flight", async () => {
+    const write = deferred<AutostartStatus>();
+    invoke.mockImplementation((command: string) => {
+      switch (command) {
+        case "categories":
+          return Promise.resolve(categories);
+        case "autostart_status":
+          return Promise.resolve({ available: true, enabled: false });
+        case "get_settings":
+          return Promise.resolve({ ...DEFAULT_SETTINGS });
+        case "set_autostart":
+          return write.promise;
+        case "scan_bin_timeout":
+          return Promise.resolve(undefined);
+        default:
+          throw new Error(`unexpected command: ${command}`);
+      }
+    });
+
+    render(App);
+    await until(() => screen.queryByText("3 LOCATIONS") !== null);
+    await fireEvent.click(screen.getByRole("button", { name: "SETTINGS" }));
+    await until(() => settingsDialog()?.open === true);
+
+    const startup = startupSwitch();
+    await until(() => startup.getAttribute("aria-disabled") === "false");
+    expect(startup.checked).toBe(false);
+    expect(screen.getByText("Off")).toBeTruthy();
+
+    await fireEvent.click(startup);
+
+    await until(() =>
+      invoke.mock.calls.some(([command]) => command === "set_autostart"),
+    );
+    expect(invoke).toHaveBeenCalledWith("set_autostart", { enabled: true });
+    // The switch holds the optimistic value, and the text says neither On nor
+    // Off until the registry answers.
+    expect(startup.checked).toBe(true);
+    expect(startup.getAttribute("aria-disabled")).toBe("true");
+    expect(screen.getByText("Saving...")).toBeTruthy();
+    expect(screen.queryByText("On")).toBeNull();
+    expect(screen.queryByText("Off")).toBeNull();
+
+    write.resolve({ available: true, enabled: true });
+    await until(() => screen.queryByText("Saving...") === null);
+
+    expect(startup.checked).toBe(true);
+    expect(screen.getByText("On")).toBeTruthy();
+    expect(startup.getAttribute("aria-disabled")).toBe("false");
+  });
+
+  it("re-reads the autostart state when Settings opens", async () => {
+    let reads = 0;
+    invoke.mockImplementation((command: string) => {
+      switch (command) {
+        case "categories":
+          return Promise.resolve(categories);
+        case "autostart_status":
+          reads += 1;
+          return Promise.resolve({ available: true, enabled: reads > 1 });
+        case "get_settings":
+          return Promise.resolve({ ...DEFAULT_SETTINGS });
+        case "scan_bin_timeout":
+          return Promise.resolve(undefined);
+        default:
+          throw new Error(`unexpected command: ${command}`);
+      }
+    });
+
+    render(App);
+    await until(() => screen.queryByText("3 LOCATIONS") !== null);
+    await until(() => reads === 1);
+    expect(screen.queryByText("On")).toBeNull();
+
+    await fireEvent.click(screen.getByRole("button", { name: "SETTINGS" }));
+    await until(() => settingsDialog()?.open === true);
+    await until(() => reads === 2);
+
+    await until(() => screen.queryByText("On") !== null);
+    expect(startupSwitch().checked).toBe(true);
+  });
+
+  it("does not let a late autostart read overwrite a fresh toggle", async () => {
+    const staleRead = deferred<AutostartStatus>();
+    let reads = 0;
+    invoke.mockImplementation((command: string) => {
+      switch (command) {
+        case "categories":
+          return Promise.resolve(categories);
+        case "autostart_status":
+          reads += 1;
+          return reads === 1
+            ? Promise.resolve({ available: true, enabled: false })
+            : staleRead.promise;
+        case "get_settings":
+          return Promise.resolve({ ...DEFAULT_SETTINGS });
+        case "set_autostart":
+          return Promise.resolve({ available: true, enabled: true });
+        case "scan_bin_timeout":
+          return Promise.resolve(undefined);
+        default:
+          throw new Error(`unexpected command: ${command}`);
+      }
+    });
+
+    render(App);
+    await until(() => screen.queryByText("3 LOCATIONS") !== null);
+    await until(() => reads === 1);
+
+    // Opening starts a refresh that is still in flight.
+    await fireEvent.click(screen.getByRole("button", { name: "SETTINGS" }));
+    await until(() => settingsDialog()?.open === true);
+    await until(() => reads === 2);
+
+    const startup = startupSwitch();
+    await until(() => startup.getAttribute("aria-disabled") === "false");
+    await fireEvent.click(startup);
+    await until(() => screen.queryByText("On") !== null);
+
+    // The read that started before the toggle resolves last and is dropped.
+    staleRead.resolve({ available: true, enabled: false });
+    await flush();
+    await flush();
+
+    expect(startup.checked).toBe(true);
+    expect(screen.getByText("On")).toBeTruthy();
+  });
+
+  it("reverts the autostart toggle and shows the error when the write fails", async () => {
+    const write = deferred<AutostartStatus>();
+    invoke.mockImplementation((command: string) => {
+      switch (command) {
+        case "categories":
+          return Promise.resolve(categories);
+        case "autostart_status":
+          return Promise.resolve({ available: true, enabled: false });
+        case "get_settings":
+          return Promise.resolve({ ...DEFAULT_SETTINGS });
+        case "set_autostart":
+          return write.promise;
+        case "scan_bin_timeout":
+          return Promise.resolve(undefined);
+        default:
+          throw new Error(`unexpected command: ${command}`);
+      }
+    });
+
+    render(App);
+    await until(() => screen.queryByText("3 LOCATIONS") !== null);
+    await fireEvent.click(screen.getByRole("button", { name: "SETTINGS" }));
+    await until(() => settingsDialog()?.open === true);
+
+    const startup = startupSwitch();
+    await until(() => startup.getAttribute("aria-disabled") === "false");
+    await fireEvent.click(startup);
+
+    await until(() => screen.getByText("Saving...") !== null);
+    expect(startup.checked).toBe(true);
+
+    write.reject("access denied");
+
+    await until(() => screen.queryByText("access denied") !== null);
+    await until(() => startup.checked === false);
+    expect(screen.queryByText("Saving...")).toBeNull();
+    expect(screen.getByText("Off")).toBeTruthy();
   });
 });

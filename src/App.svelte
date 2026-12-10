@@ -8,9 +8,11 @@
   import {
     DEFAULT_CATEGORY_COUNT,
     DEFAULT_SETTINGS,
+    type AutostartStatus,
     type Settings,
   } from "./lib/types";
   import { loadSettings, saveSettings } from "./lib/settings";
+  import { loadAutostart, saveAutostart } from "./lib/autostart";
   import type {
     CategoryInfo,
     CleanProgress,
@@ -46,6 +48,13 @@
   let settings = $state<Settings>({ ...DEFAULT_SETTINGS });
   let settingsOpen = $state(false);
   let settingsError = $state("");
+  let autostart = $state<AutostartStatus | null>(null);
+  let autostartReadFailed = $state(false);
+  let autostartError = $state("");
+  /** Bumped by every autostart read and write; only the newest one lands. */
+  let autostartGeneration = 0;
+  /** True while a registry write is in flight, which blocks a refresh. */
+  let autostartBusy = false;
   /** True once `get_settings` resolved or failed; defaults count as loaded. */
   let settingsReady = $state(false);
   /**
@@ -199,7 +208,53 @@
 
   function openSettings() {
     settingsError = "";
+    autostartError = "";
     settingsOpen = true;
+    // The row follows the registry, so re-read it on open. A write in flight
+    // owns the value, and the generation guard drops a read that loses a race.
+    if (!autostartBusy) {
+      void refreshAutostart();
+    }
+  }
+
+  async function refreshAutostart() {
+    // Every read and write takes a generation, so a read that resolves late
+    // cannot overwrite a newer toggle.
+    const generation = ++autostartGeneration;
+    autostartReadFailed = false;
+    try {
+      const status = await loadAutostart();
+      if (generation === autostartGeneration) {
+        autostart = status;
+      }
+    } catch {
+      if (generation === autostartGeneration) {
+        // An unreadable state is unknown, so the dialog says so instead of "Off".
+        autostart = null;
+        autostartReadFailed = true;
+      }
+    }
+  }
+
+  async function changeAutostart(enabled: boolean) {
+    autostartError = "";
+    const generation = ++autostartGeneration;
+    autostartBusy = true;
+    try {
+      const status = await saveAutostart(enabled);
+      if (generation === autostartGeneration) {
+        autostart = status;
+        // A finished write is a known state even if the earlier read failed.
+        autostartReadFailed = false;
+      }
+    } catch (error) {
+      if (generation === autostartGeneration) {
+        autostartError = describeError(error);
+      }
+      throw error;
+    } finally {
+      autostartBusy = false;
+    }
   }
 
   async function saveUserSettings(next: Settings) {
@@ -330,6 +385,7 @@
   onMount(() => {
     button?.focus();
     void loadCategories();
+    void refreshAutostart();
     const loadGeneration = settingsGeneration;
     void loadSettings()
       .then((loaded) => {
@@ -501,9 +557,13 @@
 <SettingsDialog
   open={settingsOpen}
   {settings}
+  {autostart}
+  {autostartReadFailed}
   ready={settingsReady}
   error={settingsError}
+  {autostartError}
   onSave={saveUserSettings}
+  onAutostart={changeAutostart}
   onClose={() => {
     settingsOpen = false;
     settingsError = "";

@@ -55,7 +55,7 @@ Void is deliberately small in scope. It does not clean the registry, does not
 | Telemetry | None |
 | Close behaviour | Closing the window exits the process; nothing stays resident |
 | Tray | No tray icon in v1 |
-| Autostart | Off by default; when enabled it opens the Void window at Windows sign-in; ships with the installer release (v1.1), not with the portable ZIP |
+| Autostart | Off by default; when enabled it opens the Void window at Windows sign-in. Stored as the per-user `HKCU` Run value `Void`, never in `settings.json`. Offered only by the installed build (v1.1); the portable ZIP has no `uninstall.exe` and its toggle stays disabled |
 | Memory budget | At most 150 MB for the whole process tree (Void plus WebView2 children) with the window open in a release build; zero when closed |
 
 ## 6. Product principles
@@ -189,7 +189,17 @@ Void is deliberately small in scope. It does not clean the registry, does not
   whose `version` is newer than this build use defaults in memory and are left
   untouched. Only a file that was read but failed to parse or validate is
   recovered.
-- No other configuration in v1.
+- No other configuration in `settings.json`. Autostart is not part of this
+  file: it is only the per-user value `Void` under
+  `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, which is off by default.
+  Only the installed build offers the toggle: the portable ZIP ships without
+  `uninstall.exe`, so its row is disabled with a short explanation. The
+  settings screen shows the live registry state; a value that cannot be read is
+  shown as unknown, never as off, and the toggle stays usable so a write acts as
+  the retry. Turning it on writes the quoted path of the running `Void.exe`;
+  turning it off deletes the value. A value that points at another copy of Void
+  counts as off, and a `REG_EXPAND_SZ` value is compared after expanding
+  `%NAME%`. The stock uninstaller removes the value when it is not updating.
 
 ## 9. Cleaning categories for v1
 
@@ -363,8 +373,9 @@ struct CleanProgress {
   exact build, and GitHub build provenance.
 - v1.1: NSIS per-user installer, no administrator rights and no UAC, installs
   under `%LOCALAPPDATA%\Void`, adds a Start Menu shortcut and an uninstaller,
-  and upgrades in place, replacing files from the previous version. It also
-  creates or removes the per-user autostart entry when that setting changes.
+  and upgrades in place, replacing files from the previous version. The
+  uninstaller removes the per-user autostart value `Void` when it is not
+  updating, so no entry is left behind.
 - `%LOCALAPPDATA%\Void` is both the install directory and the data directory:
   `settings.json` and `logs\` live there. Upgrades and a normal uninstall leave
   them untouched. The uninstaller removes `logs\`, `settings.json` and any
@@ -391,8 +402,7 @@ struct CleanProgress {
 
 ## 16. Roadmap after v1
 
-- Per-user installer with in-place upgrade (v1.1), plus a per-user autostart
-  toggle (off by default, ships with the installer).
+- Per-user installer with in-place upgrade (v1.1).
 - Signed auto-update through `tauri-plugin-updater` (v1.2).
 - Elevated mode: Windows Update cache, `C:\Windows\Temp`, Windows.old,
   WinSxS/DISM component cleanup, Delivery Optimization.

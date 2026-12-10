@@ -23,6 +23,23 @@ export const DEFAULT_SETTINGS: Settings = {
   corrupt_recovered: false,
 };
 
+/** Matches `AutostartStatus` in `src-tauri/src/autostart.rs`. */
+export interface AutostartStatus {
+  /** False in the portable build, which has no `uninstall.exe` beside it. */
+  available: boolean;
+  /**
+   * The live `HKCU` Run value, not a value copied into settings.json.
+   * `null` means the value could not be read; that is unknown, not off.
+   */
+  enabled: boolean | null;
+}
+
+/** The portable build: nothing is read, so nothing is known to be on. */
+export const DEFAULT_AUTOSTART: AutostartStatus = {
+  available: false,
+  enabled: null,
+};
+
 export type Risk = "safe" | "caution";
 
 export interface CategoryInfo {
