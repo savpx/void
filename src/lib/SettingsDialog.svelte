@@ -1,13 +1,23 @@
 <script lang="ts">
   import { tick } from "svelte";
-  import { DEFAULT_SETTINGS, type Settings } from "./types";
+  import {
+    DEFAULT_SETTINGS,
+    type AutostartStatus,
+    type Settings,
+  } from "./types";
 
   interface Props {
     open: boolean;
     settings: Settings;
+    /** `null` until `autostart_status` resolves. */
+    autostart: AutostartStatus | null;
+    /** True when the `autostart_status` call itself failed. */
+    autostartReadFailed: boolean;
     ready: boolean;
     error?: string;
+    autostartError?: string;
     onSave: (settings: Settings) => void | Promise<void>;
+    onAutostart: (enabled: boolean) => void | Promise<unknown>;
     onClose: () => void;
     onClosed: () => void;
   }
@@ -15,9 +25,13 @@
   let {
     open,
     settings,
+    autostart = null,
+    autostartReadFailed = false,
     ready,
     error = "",
+    autostartError = "",
     onSave,
+    onAutostart,
     onClose,
     onClosed,
   }: Props = $props();
@@ -28,6 +42,8 @@
   let retention = $state<number | undefined>(
     DEFAULT_SETTINGS.log_retention_days,
   );
+  let startup = $state(false);
+  let startupBusy = $state(false);
   let noticeVisible = $state(false);
   let saving = $state(false);
   let wasOpen = false;
@@ -36,6 +52,54 @@
 
   const MIN_RETENTION_DAYS = 1;
   const MAX_RETENTION_DAYS = 365;
+  const AUTOSTART_NOTE_ID = "settings-autostart-note";
+
+  /**
+   * One state at a time: while the registry write is in flight nothing claims
+   * On or Off, so the text and the switch cannot contradict each other.
+   */
+  const autostartState = $derived.by(() => {
+    if (startupBusy) {
+      return "Saving...";
+    }
+    if (autostartReadFailed) {
+      return "Unknown";
+    }
+    if (autostart === null) {
+      return "Checking...";
+    }
+    if (!autostart.available) {
+      return "Not available";
+    }
+    if (autostart.enabled === null) {
+      return "Unknown";
+    }
+    return autostart.enabled ? "On" : "Off";
+  });
+
+  const autostartNote = $derived.by(() => {
+    if (autostartReadFailed) {
+      return "Could not read the startup setting.";
+    }
+    if (autostart === null) {
+      return "";
+    }
+    if (!autostart.available) {
+      return "Available in the installed build only.";
+    }
+    if (autostart.enabled === null) {
+      return "Could not read the startup setting.";
+    }
+    return "";
+  });
+
+  /** A disabled input loses focus, so the switch stays focusable and guarded. */
+  const autostartBlocked = $derived(
+    startupBusy || autostartReadFailed || autostart === null || !autostart.available,
+  );
+
+  /** One alert area, so a settings error and a registry error never stack. */
+  const dialogError = $derived(error || autostartError);
 
   function clampRetention(value: number | undefined): number {
     if (value === undefined || !Number.isFinite(value)) {
@@ -73,11 +137,40 @@
     });
   });
 
+  $effect(() => {
+    // The registry is the source of truth: follow the live value, but let a
+    // toggle that is still being written keep its optimistic position.
+    if (!startupBusy) {
+      startup = autostart?.enabled === true;
+    }
+  });
+
+  async function toggleAutostart(event: Event) {
+    const input = event.currentTarget as HTMLInputElement;
+    if (autostartBlocked) {
+      // The switch stays focusable, so a guarded click has to put the DOM
+      // back in line with the state the dialog is showing.
+      input.checked = startup;
+      return;
+    }
+    const enabled = input.checked;
+    startup = enabled;
+    startupBusy = true;
+    try {
+      await onAutostart(enabled);
+    } catch {
+      // The parent shows the error and the switch returns to the live value.
+      startup = autostart?.enabled === true;
+    } finally {
+      startupBusy = false;
+    }
+  }
+
   function handleCancel(event: Event) {
-    // Escape must not close the dialog while a save is in flight, so a late
-    // write error stays visible.
+    // Escape must not close the dialog while a write is in flight, so a late
+    // error stays visible.
     event.preventDefault();
-    if (saving) {
+    if (saving || startupBusy) {
       return;
     }
     onClose();
@@ -88,7 +181,9 @@
   }
 
   async function save() {
-    if (saving || !ready) {
+    // A registry write must finish first: closing on SAVE would hide a late
+    // autostart error.
+    if (saving || startupBusy || !ready) {
       return;
     }
     saving = true;
@@ -125,8 +220,8 @@
     </p>
   {/if}
 
-  {#if error}
-    <p class="error" role="alert">{error}</p>
+  {#if dialogError}
+    <p class="error" role="alert">{dialogError}</p>
   {/if}
 
   <div class="rows">
@@ -158,7 +253,25 @@
       <span class="label">LANGUAGE</span>
       <span class="value">English</span>
     </div>
+
+    <div class="row">
+      <label class="label" for="settings-autostart">START WITH WINDOWS</label>
+      <span class="startup-state" aria-live="polite">{autostartState}</span>
+      <input
+        id="settings-autostart"
+        class="switch"
+        type="checkbox"
+        checked={startup}
+        aria-disabled={autostartBlocked}
+        aria-describedby={autostartNote ? AUTOSTART_NOTE_ID : undefined}
+        onchange={toggleAutostart}
+      />
+    </div>
   </div>
+
+  {#if autostartNote}
+    <p class="note" id={AUTOSTART_NOTE_ID}>{autostartNote}</p>
+  {/if}
 
   <p class="note">Russian arrives in v1.2.</p>
 
@@ -166,13 +279,13 @@
     <button
       class="secondary"
       type="button"
-      disabled={saving}
+      disabled={saving || startupBusy}
       onclick={onClose}>CLOSE</button
     >
     <button
       class="confirm"
       type="button"
-      disabled={saving || !ready}
+      disabled={saving || startupBusy || !ready}
       aria-busy={saving}
       onclick={save}
     >
@@ -255,6 +368,16 @@
     color: var(--fg);
   }
 
+  .startup-state {
+    margin-left: auto;
+    color: var(--ink-70);
+    text-align: right;
+  }
+
+  .label[for] {
+    cursor: pointer;
+  }
+
   .switch {
     position: relative;
     width: 28px;
@@ -285,6 +408,11 @@
   .switch:checked::after {
     left: 14px;
     background: var(--accent);
+  }
+
+  .switch[aria-disabled="true"] {
+    cursor: default;
+    opacity: 0.55;
   }
 
   .switch:focus-visible,

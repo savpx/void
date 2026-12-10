@@ -1,3 +1,4 @@
+pub mod autostart;
 pub mod cleaner;
 pub mod commands;
 pub mod scanner;
@@ -14,7 +15,9 @@ pub fn run() {
             commands::categories,
             commands::clean,
             commands::get_settings,
-            commands::save_settings
+            commands::save_settings,
+            commands::autostart_status,
+            commands::set_autostart
         ])
         .run(tauri::generate_context!())
         .expect("error while running Void");

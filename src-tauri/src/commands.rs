@@ -8,6 +8,7 @@ use std::time::{Instant, SystemTime};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 
+use crate::autostart::{self, AutostartStatus, RunKey, WindowsRunKey};
 use crate::cleaner::log::{CleanLog, LogSink, note_scan, stale_logs};
 use crate::cleaner::plan::{CleanProgress, CleanRequest, CleanResult, run_clean, validate_request};
 use crate::cleaner::recycle::{Recycler, WindowsRecycler};
@@ -77,6 +78,45 @@ pub fn save_settings(settings: Settings) -> Result<(), String> {
             "could not save settings to {}: {error}",
             directory.join("settings.json").display()
         )
+    })
+}
+
+/// The live per-user autostart state. The installed build is the only build
+/// allowed to change it; a portable build reports it as unavailable.
+#[tauri::command]
+pub fn autostart_status() -> AutostartStatus {
+    match std::env::current_exe() {
+        Ok(executable) => autostart::status(&WindowsRunKey::run(), &executable),
+        // Without a known executable path no build can own an entry.
+        Err(_) => AutostartStatus::unavailable(),
+    }
+}
+
+/// Apply the autostart toggle immediately and return the state that was
+/// applied. The registry write is the only change; `settings.json` is never
+/// touched.
+#[tauri::command]
+pub fn set_autostart(enabled: bool) -> Result<AutostartStatus, String> {
+    let executable = std::env::current_exe()
+        .map_err(|error| format!("cannot resolve the running executable: {error}"))?;
+    apply_autostart(&WindowsRunKey::run(), &executable, enabled)
+}
+
+fn apply_autostart(
+    key: &dyn RunKey,
+    executable: &Path,
+    enabled: bool,
+) -> Result<AutostartStatus, String> {
+    if !autostart::is_available(executable) {
+        return Err("autostart is available in the installed build only".to_string());
+    }
+
+    autostart::set_enabled(key, enabled, executable)
+        .map_err(|error| format!("could not update the Windows startup entry: {error}"))?;
+
+    Ok(AutostartStatus {
+        available: true,
+        enabled: Some(enabled),
     })
 }
 
@@ -494,6 +534,76 @@ mod tests {
             serde_json::from_slice(&fs::read(&settings_path).expect("read recovered settings"))
                 .expect("recovered settings are valid JSON");
         assert!(recovered.corrupt_recovered);
+    }
+
+    #[test]
+    fn a_portable_build_rejects_the_toggle_without_writing() {
+        use crate::autostart::test_support::FakeRunKey;
+        use crate::cleaner::test_support::TempFixture;
+
+        let fixture = TempFixture::new("autostart-portable-command");
+        let executable = fixture.join("Void.exe");
+        std::fs::write(&executable, b"").expect("write Void.exe");
+        let key = FakeRunKey::default();
+
+        let error = apply_autostart(&key, &executable, true)
+            .expect_err("a portable build must refuse the toggle");
+
+        assert!(error.contains("installed build"), "{error}");
+        assert_eq!(
+            key.stored(),
+            None,
+            "a refused toggle must not write the Run value"
+        );
+    }
+
+    #[test]
+    fn an_installed_build_applies_and_reports_the_toggle() {
+        use crate::autostart::test_support::FakeRunKey;
+        use crate::cleaner::test_support::TempFixture;
+
+        let fixture = TempFixture::new("autostart-installed-command");
+        let executable = fixture.join("Void.exe");
+        std::fs::write(&executable, b"").expect("write Void.exe");
+        std::fs::write(fixture.join("uninstall.exe"), b"").expect("write uninstall.exe");
+        let key = FakeRunKey::default();
+
+        let status = apply_autostart(&key, &executable, true).expect("enable autostart");
+
+        assert_eq!(
+            status,
+            AutostartStatus {
+                available: true,
+                enabled: Some(true),
+            }
+        );
+        assert_eq!(key.stored(), Some(format!("\"{}\"", executable.display())));
+
+        let status = apply_autostart(&key, &executable, false).expect("disable autostart");
+
+        assert_eq!(status.enabled, Some(false));
+        assert_eq!(key.stored(), None);
+    }
+
+    #[test]
+    fn a_registry_error_is_reported_as_a_command_error() {
+        use crate::autostart::test_support::FakeRunKey;
+        use crate::cleaner::test_support::TempFixture;
+
+        let fixture = TempFixture::new("autostart-write-error");
+        let executable = fixture.join("Void.exe");
+        std::fs::write(&executable, b"").expect("write Void.exe");
+        std::fs::write(fixture.join("uninstall.exe"), b"").expect("write uninstall.exe");
+        let key = FakeRunKey {
+            fail_write: true,
+            ..FakeRunKey::default()
+        };
+
+        let error = apply_autostart(&key, &executable, true).expect_err("write is denied");
+
+        assert!(error.contains("Windows startup entry"), "{error}");
+        assert!(error.contains("write denied"), "{error}");
+        assert_eq!(key.stored(), None);
     }
 
     #[test]
