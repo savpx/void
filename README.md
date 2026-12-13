@@ -127,7 +127,7 @@ A real clean writes one log per run to `%LOCALAPPDATA%\Void\logs`; logs older th
 
 **How do I change the dry-run default, permanent delete or log retention?**
 
-Version 1.1 adds a settings screen for these; they are stored in `%LOCALAPPDATA%\Void\settings.json`. The published 1.0.3 release does not include the screen.
+Version 1.1 has a settings screen for these; they are stored in `%LOCALAPPDATA%\Void\settings.json`.
 
 <p align="center">
   <picture>

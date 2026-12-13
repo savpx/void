@@ -64,11 +64,17 @@ jobs:
             throw "Tag name does not contain a version."
           }
           $packageVersion = (Get-Content "package.json" -Raw | ConvertFrom-Json).version
+          # The lockfile has an empty property name for the root package, which
+          # ConvertFrom-Json rejects unless it returns a hashtable.
+          $packageLockVersion = (Get-Content "package-lock.json" -Raw | ConvertFrom-Json -AsHashtable).version
           $metadata = cargo metadata --no-deps --locked --format-version 1 --manifest-path "src-tauri/Cargo.toml" | ConvertFrom-Json
           $cargoVersion = ($metadata.packages | Where-Object { $_.name -eq "void" }).version
           $tauriVersion = (Get-Content "src-tauri/tauri.conf.json" -Raw | ConvertFrom-Json).version
           if ($version -ne $packageVersion) {
             throw "Tag version '$version' does not match package.json version '$packageVersion'."
+          }
+          if ($version -ne $packageLockVersion) {
+            throw "Tag version '$version' does not match package-lock.json version '$packageLockVersion'."
           }
           if ($version -ne $cargoVersion) {
             throw "Tag version '$version' does not match src-tauri/Cargo.toml version '$cargoVersion'."
@@ -190,6 +196,12 @@ jobs:
             dumps) are deleted permanently and cannot be restored. Turn this off
             in Settings -> PERMANENT DELETE. `%TEMP%` always goes to the Recycle
             Bin, and the Recycle Bin category is unaffected.
+
+            **Start with Windows (off by default):** the installed build can start
+            Void at Windows sign-in. The START WITH WINDOWS toggle in Settings is off
+            by default and writes only the per-user Run value `Void`; turning it off
+            deletes the value, and the uninstaller removes it. The portable build does
+            not offer it.
 
             Both builds are unsigned, so Windows SmartScreen may warn on first launch.
             If you trust the download, click **More info -> Run anyway**.

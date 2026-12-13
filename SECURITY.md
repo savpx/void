@@ -2,11 +2,11 @@
 
 ## Supported versions
 
-Only the latest published v1.0.x release is supported.
+Only the latest published v1.1.x release is supported.
 
 | Version | Supported |
 | --- | --- |
-| 1.0.x | Yes |
+| 1.1.x | Yes |
 
 ## Reporting a vulnerability
 
