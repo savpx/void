@@ -152,15 +152,13 @@ npm run tauri build
 
 ## Code signing policy
 
-Free code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org).
-
 Committers and reviewers: [@savpx](https://github.com/savpx). Approvers: [@savpx](https://github.com/savpx). Every change from outside the project goes through a pull request review before merge.
 
-Signed binaries are produced only by the release workflow from the tagged source in this repository; no binary is signed from a local build.
+Release binaries are not signed, and they are produced only by the release workflow from the tagged source.
 
 This program does not transfer any information to other networked systems unless specifically requested by the user.
 
-Code signing is planned through SignPath Foundation once the project has broader adoption; the Foundation reviewed the application and asked us to reapply later. Current releases are unsigned, so Windows may warn on first launch; see the SmartScreen section above.
+Current releases are unsigned, so Windows may warn on first launch; see the SmartScreen section above.
 
 ## License
 
