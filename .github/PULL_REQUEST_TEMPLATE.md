@@ -22,7 +22,7 @@
 
 - [ ] The change stays within the approved scope in `SPEC.md`.
 - [ ] Nothing requires administrator rights or touches system directories.
-- [ ] Deletions, if any, go to the Recycle Bin with no permanent-delete fallback.
+- [ ] Deletions go to the Recycle Bin, except the documented exceptions: regenerable categories the user acknowledged, the Recycle Bin category itself, and the permanent fallback when the bin cannot hold a file.
 - [ ] No telemetry, no network calls, no secrets in the code or logs.
 - [ ] Documentation is updated where behaviour or commands changed.
 - [ ] `npm run check` and `npm run build` pass.

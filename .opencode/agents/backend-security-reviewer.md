@@ -45,7 +45,7 @@ Mandatory checks:
 1. Memory safety and FFI: every `unsafe` block has a documented invariant; handles and COM objects are closed on every path; HRESULTs are checked; no `unwrap` or `expect` on user or OS input.
 2. Paths: no traversal, no following reparse points, junctions or symlinks where the product forbids it; canonicalization and whitelist validation happen before any delete.
 3. TOCTOU: validate and act on the same handle where possible; a file swapped between scan and delete must not escape the whitelist.
-4. Deletion: Recycle Bin through `IFileOperation` with undo; no permanent-delete fallback; `PERM` only when the shell reports it.
+4. Deletion: Recycle Bin through `IFileOperation` with undo, except regenerable categories deleted permanently only after the user's acknowledgement; `user_temp` is never permanent and the `recycle_bin` category is explicitly permanent.
 5. Dry run: no writes, no log, no Recycle Bin call.
 6. Concurrency: scan cancellation, state locks, no deadlock, no data race, bounded queues.
 7. IPC: every command validates input, returns a typed error, and cannot panic the app.

@@ -1,6 +1,6 @@
 # Void - Specification
 
-**Status:** approved v1 scope
+**Status:** approved v1.1 scope
 **Owner:** savpx
 **License:** GPL-3.0-only
 
