@@ -244,7 +244,7 @@ Void is deliberately small in scope. It does not clean the registry, does not
   `uninstall.exe`, so its row is disabled with a short explanation. The
   settings screen shows the live registry state; a value that cannot be read is
   shown as unknown, never as off, and the toggle stays usable so a write acts as
-  the retry. Turning it on writes the quoted path of the running `Void.exe`;
+  the retry. Turning it on writes the quoted path of the running `void.exe`;
   turning it off deletes the value. A value that points at another copy of Void
   counts as off, and a `REG_EXPAND_SZ` value is compared after expanding
   `%NAME%`. The stock uninstaller removes the value when it is not updating.
@@ -411,7 +411,7 @@ struct CleanProgress {
 
 - Cold start under 1 s.
 - Binary size target under 12 MB (zipped release).
-- At most 150 MB for the whole process tree (Void.exe plus its
+- At most 150 MB for the whole process tree (void.exe plus its
   msedgewebview2.exe children) with the window open in a release build, and
   zero when closed. Measured by summing those processes in a release build.
 - The scanner streams progress and per-category results, stays cancellable at
